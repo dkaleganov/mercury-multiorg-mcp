@@ -161,7 +161,10 @@ uvx --from 'git+https://github.com/dkaleganov/mercury-multiorg-mcp@<FULL_COMMIT_
 ## Configure
 
 1. In each Mercury org: org switcher → All Settings → Tokens → create a
-   **Read Only** token (no IP allowlist required).
+   **Read Only** token. Mercury does not require an IP allowlist for Read
+   Only tokens, so someone who copies a usable token may be able to read
+   that organization's data from another network (see "Agentic clients"
+   below).
 2. Copy [`entities.example.yaml`](https://github.com/dkaleganov/mercury-multiorg-mcp/blob/v0.1.8/entities.example.yaml) to a private location outside this repo and
    list your orgs (`key`, `display_name`, `token_env`; the env var name must
    start with `MERCURY_TOKEN_`).
@@ -236,6 +239,64 @@ ignored with a warning, and the documents gate and the API base come only
 from the command line or the real environment. Keep the registry and the
 dotenv file outside any repository, owned by the user that runs the
 server, with no group or other permission bits (for example `chmod 600`).
+If the model in your client can run commands or read files, that is not
+enough; see "Agentic clients" below.
+
+### Agentic clients
+
+Some clients let the model run shell commands, read files or fetch web
+pages. There the model can reach whatever those tools can reach, and this
+server returns third-party text that can carry instructions. A token the
+agent can read is a token an injected instruction can copy. Mercury does
+not require an IP allowlist for Read Only tokens, so someone who copies a
+usable token may read that organization's data from another network,
+including the full account numbers this server masks. Before you connect
+this server to such a client:
+
+- **Start the server with credentials the agent cannot reach.** Keep
+  `MERCURY_TOKEN_*` out of your shell profile, out of the client's own
+  environment and out of any config file the agent can read. With `${VAR}`
+  expansion the client holds the token itself, and commands it starts with
+  that environment inherit it. Use an env file or a launcher whose secret
+  source the agent's shell, file and web tools cannot read.
+- **Deny the agent access** to the env file, the registry, the launcher,
+  the server's installation, the running server process and your secret
+  manager's session, with the client's permission rules or a sandbox.
+  Check each denial with a harmless stand-in secret. A registry the agent
+  can change can map an entity key to another organization's token.
+- **Keep `--allow-documents` off** unless the session needs the documents.
+  Never turn it on in a session that also has web tools: the PDFs are
+  unredacted.
+- **Replace the token if you suspect exposure.** If the agent ran commands
+  or fetched pages you did not ask for after reading Mercury data, delete
+  the token in Mercury (All Settings, Tokens), create a new one, and update
+  the server's and the keepalive's secret. An escaped character in a result
+  is no proof of an attack, and a result without one is no proof of safety.
+
+A launcher, an env file with mode 600 or a separate config file isolates
+nothing from an agent that runs commands as your user. The token is
+separated from the agent only when the agent's tools run in a sandbox, or
+as another user, that cannot read these files or the server process, while
+the server can still read its own inputs.
+
+A launcher, for example. Install the server first, into a virtual
+environment the agent cannot change (the pinned `pip install` command
+under "Install"). Then set this script as the client's `command`, with a
+secret lookup that only this launcher can use. The lookup command receives
+only the lookup name, and the server receives the token in its
+environment. The script turns shell tracing off before the lookup, stops
+when the lookup fails or returns nothing, and never passes the token as a
+command-line argument, which other processes can read:
+
+```sh
+#!/bin/sh
+set +x
+set -eu
+MERCURY_TOKEN_ACME_MAIN="$(/private/path/secret-reader read mercury-acme-main)"
+case "$MERCURY_TOKEN_ACME_MAIN" in '') exit 1 ;; esac
+export MERCURY_TOKEN_ACME_MAIN
+exec /private/path/venv/bin/mercury-multiorg-mcp --entities /private/path/entities.yaml
+```
 
 ### Claude Code (`.mcp.json`)
 
@@ -243,6 +304,12 @@ Claude Code expands `${VAR}` from its environment. This repository includes
 an example `.mcp.json`; clients that discover this format may offer to
 launch it. It points to the synthetic example registry and contains no
 credentials (so `list_accounts` returns a clean per-entity error).
+
+Claude Code can run shell commands for the model. With the `${VAR}` form
+below, the token must be in Claude Code's own environment, and commands it
+starts with that environment can read it. If the model has those tools,
+follow "Agentic clients" above and use an env file the server can read and
+the agent cannot.
 
 ```json
 {
@@ -263,6 +330,10 @@ credentials (so `list_accounts` returns a clean per-entity error).
 ```
 
 ### Claude Desktop (`claude_desktop_config.json`)
+
+If the model in this client can read files or run commands through other
+MCP servers, keep the env file where those tools cannot read it (see
+"Agentic clients" above).
 
 Open Settings → Developer → Edit Config. Use `--env-file` so this setup
 does not depend on client-specific placeholder expansion:
@@ -286,6 +357,10 @@ does not depend on client-specific placeholder expansion:
 
 ### Codex CLI (`~/.codex/config.toml`)
 
+Codex can run shell commands for the model: keep the env file where those
+commands cannot read it, and keep tokens out of this config file, where
+they would sit as plaintext (see "Agentic clients" above).
+
 ```toml
 [mcp_servers.mercury-multiorg]
 command = "uvx"
@@ -305,6 +380,9 @@ Cascade uses `~/.codeium/windsurf/mcp_config.json`. The current default
 Devin Local agent uses its own CLI configuration; this example targets
 legacy Cascade. Both use an `mcpServers` map. Use `--env-file` unless your
 client's documentation says it expands environment placeholders.
+
+In agent mode the model here can run commands and read files: keep the env
+file where they cannot read it (see "Agentic clients" above).
 
 ```json
 {
@@ -328,6 +406,9 @@ client's documentation says it expands environment placeholders.
 VS Code uses a `servers` map (not `mcpServers`) and an explicit
 `"type": "stdio"`:
 
+In agent mode the model here can run commands and read files: keep the env
+file where they cannot read it (see "Agentic clients" above).
+
 ```json
 {
   "servers": {
@@ -345,6 +426,9 @@ VS Code uses a `servers` map (not `mcpServers`) and an explicit
 ```
 
 ### Gemini CLI (`~/.gemini/settings.json` or `.gemini/settings.json`)
+
+In agent mode the model here can run commands and read files: keep the env
+file where they cannot read it (see "Agentic clients" above).
 
 ```json
 {
