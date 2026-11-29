@@ -30,7 +30,13 @@ from . import __version__
 from .client import MercuryClient
 from .errors import InvalidTokenError, MercuryAPIError, MercuryMultiOrgError, MissingTokenError, redact
 from .registry import Registry
-from .server import install_redacting_excepthooks, install_redacting_logging, load_startup_config, quiet_http_loggers
+from .server import (
+    ENV_FILE_HELP,
+    install_redacting_excepthooks,
+    install_redacting_logging,
+    load_startup_config,
+    quiet_http_loggers,
+)
 
 ClientFactory = Callable[[str, str], MercuryClient]  # (token, api_base)
 
@@ -45,11 +51,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         description="Touch every configured Mercury org once so its API token is not deleted for inactivity.",
     )
     p.add_argument("--entities", metavar="PATH", help="Entity registry YAML. Falls back to $MERCURY_ENTITIES_FILE.")
-    p.add_argument(
-        "--env-file",
-        metavar="PATH",
-        help="Load this dotenv file before resolving tokens (existing env vars win). No implicit .env is read.",
-    )
+    p.add_argument("--env-file", metavar="PATH", help=ENV_FILE_HELP)
     p.add_argument(
         "--api-base",
         metavar="URL",

@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 import threading
 import traceback
@@ -28,7 +29,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timezone
 from typing import Annotated, Any
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 # SDK v2 (mcp>=2.2): the FastMCP class was renamed to MCPServer and moved to
 # `mcp.server`. The July 2026 brief targeted the v1 `mcp.server.fastmcp`
@@ -51,7 +52,7 @@ from .client import (
     validate_api_base,
     validate_pdf_bytes,
 )
-from .errors import ExactValueError, MercuryMultiOrgError, RegistryError, redact
+from .errors import ExactValueError, MercuryMultiOrgError, RegistryError, redact, safe_text
 from .projections import (  # noqa: F401  (re-exported for tests and callers)
     _ACCOUNT_FIELDS,
     _RECIPIENT_ATTACHMENT_FIELDS,
@@ -77,7 +78,8 @@ from .projections import (  # noqa: F401  (re-exported for tests and callers)
     project_webhook,
     usable_id,
 )
-from .registry import Registry
+from .registry import _ENV_RE as _TOKEN_NAME_RE
+from .registry import ENTITIES_FILE_ENV, Registry
 
 SERVER_NAME = "mercury-multiorg"
 
@@ -103,7 +105,8 @@ Mercury's response.
 `reportable_totals` is a 1099 pre-filing cross-check; its `needs_review`
 buckets are for a human to confirm, never to add to a filing unreviewed.
 `get_statement_pdf` and `get_invoice_pdf` exist only when the server was
-started with `--allow-documents`; they return the document verbatim (full
+started with `--allow-documents` or with `MERCURY_ALLOW_DOCUMENTS` set to a
+true value in its own environment; they return the document verbatim (full
 account details, unredacted) as an embedded application/pdf blob capped at
 10 MB, never written to disk. `server_info.documents_enabled` says which.
 """
@@ -1149,14 +1152,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         metavar="PATH",
         help="Entity registry YAML. Falls back to $MERCURY_ENTITIES_FILE. No implicit default.",
     )
-    p.add_argument(
-        "--env-file",
-        metavar="PATH",
-        help=(
-            "Load this dotenv file before resolving tokens (existing env vars win). "
-            "Without this flag no dotenv file is read from anywhere."
-        ),
-    )
+    p.add_argument("--env-file", metavar="PATH", help=ENV_FILE_HELP)
     p.add_argument(
         "--api-base",
         metavar="URL",
@@ -1175,7 +1171,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help=(
             "Register get_statement_pdf and get_invoice_pdf, which return documents verbatim (unredacted). "
-            f"Off by default; ${ALLOW_DOCUMENTS_ENV}=1 is equivalent."
+            f"Off by default; {ALLOW_DOCUMENTS_ENV}=1 in the real environment is equivalent (an --env-file cannot set it)."
         ),
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -1255,6 +1251,186 @@ def quiet_http_loggers() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
+ENV_FILE_HELP = (
+    "Load token bindings (MERCURY_TOKEN_*) and the optional registry path (MERCURY_ENTITIES_FILE) from this dotenv "
+    "file before resolving tokens. Values are literal (no ${VAR} expansion) and existing environment variables win. "
+    "Other keys are ignored with a warning. Without this flag no dotenv file is read."
+)
+
+# python-dotenv's own spellings of a true PYTHON_DOTENV_DISABLED (dotenv/main.py, 1.2.3).
+_DOTENV_DISABLED_ENV = "PYTHON_DOTENV_DISABLED"
+_DOTENV_TRUE = frozenset({"1", "true", "t", "yes", "y"})
+_DOTENV_PARSE_MESSAGE = "python-dotenv could not parse statement starting at line %s"
+# Ignored keys named in the --env-file warning; every other ignored key is only counted.
+_NAMED_IGNORED_EXACT = ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE")
+_NAMED_IGNORED_ANY_CASE = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+
+
+def _posix() -> bool:
+    return os.name == "posix"
+
+
+def _assign(name: str, value: str) -> None:
+    """Apply one accepted --env-file binding (a seam for the binding-isolation tests)."""
+    os.environ[name] = value
+
+
+class _DotenvDiagnostics(logging.Handler):
+    """Collects python-dotenv's line-number diagnostics while the file is parsed, so they print only on success."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.lines: list[int] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.msg == _DOTENV_PARSE_MESSAGE and record.args and isinstance(record.args[0], int):
+            self.lines.append(record.args[0])
+
+
+class _EnvFile:
+    """What one --env-file read produced: warnings held back until every fatal check has passed."""
+
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+        self.failed_tokens: list[str] = []
+        self.parser_lines: list[int] = []
+
+    def held_warnings(self, registry: Registry) -> list[str]:
+        """The held warnings in print order; a failed binding is named only when the registry configures it."""
+        configured = {e.token_env for e in registry.entities()}
+        named = [name for name in self.failed_tokens if name in configured]
+        unnamed = len(self.failed_tokens) - len(named)
+        lines = list(self.warnings)
+        lines += [
+            f"warning: --env-file: {name} was not applied (NUL or an unassignable value); entities using it have no token"
+            for name in named
+        ]
+        if unnamed:
+            lines.append(
+                f"warning: --env-file: {unnamed} other MERCURY_TOKEN_* binding{'s' if unnamed != 1 else ''} not used by "
+                "the registry could not be applied (NUL or an unassignable value)"
+            )
+        lines += [f"warning: --env-file: python-dotenv could not parse statement starting at line {n}" for n in self.parser_lines]
+        return lines
+
+
+def _ignored_label(name: str, *, documents_flag: bool) -> str | None:
+    """The fixed label for an ignored key on the named list, else ``None`` (the key is only counted)."""
+    if name == ALLOW_DOCUMENTS_ENV:
+        return f"{name} (use --allow-documents or the real environment)" if documents_flag else name
+    if name == "MERCURY_API_BASE":
+        return f"{name} (use --api-base or the real environment)"
+    if name.upper() in _NAMED_IGNORED_ANY_CASE:
+        return name.upper()
+    if name in _NAMED_IGNORED_EXACT:
+        return name
+    return None
+
+
+def _ignored_keys_warning(labels: list[str], others: int) -> str | None:
+    if not labels and not others:
+        return None
+    parts = list(labels)
+    if others:
+        parts.append(f"{others} {'other ' if labels else ''}key{'s' if others != 1 else ''}")
+    listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    return f"warning: --env-file applies only MERCURY_TOKEN_* and MERCURY_ENTITIES_FILE lines; ignored {listed}"
+
+
+def _read_env_file(path: str, *, entities_flag: bool, documents_flag: bool) -> _EnvFile:
+    """Apply an --env-file's token bindings and optional registry path; hold every warning (v0.1.9, MER-06).
+
+    The file is opened once as UTF-8; on POSIX the open descriptor's
+    ``fstat`` gives the mode and owner checks, and the same stream is parsed
+    once with ``interpolate=False`` (``${VAR}`` stays literal; dotenv quoting,
+    escapes and comments apply; the last binding of a name wins). Accepted
+    names: ``MERCURY_TOKEN_*`` (the registry's token-name rule) and
+    ``MERCURY_ENTITIES_FILE``. A name the process environment already holds,
+    even empty, is skipped, and so is the file's registry path when
+    ``--entities`` is given, or a bare key. An active token binding that
+    holds NUL or cannot be assigned is skipped alone; an active registry path
+    that cannot be applied is fatal. A file that cannot be opened or is not
+    UTF-8 anywhere is fatal. Raises :class:`RegistryError` (one safe line).
+    """
+    shown = safe_text(path)
+    outcome = _EnvFile()
+    try:
+        stream = open(path, encoding="utf-8")  # noqa: SIM115  (closed below; its descriptor is checked first)
+    except OSError as exc:
+        raise RegistryError(f"--env-file could not be read ({shown}): {exc.__class__.__name__}") from None
+    with stream:
+        info = os.fstat(stream.fileno())
+        if _posix():
+            mode = stat.S_IMODE(info.st_mode)
+            if mode & 0o077:
+                outcome.warnings.append(
+                    f"warning: --env-file {shown} has group or other permission bits set (mode {mode:04o}); "
+                    "restrict it to its owner, for example chmod 600"
+                )
+            if info.st_uid != os.geteuid():
+                outcome.warnings.append(
+                    f"warning: --env-file {shown} is owned by another user; use a private copy owned by the user "
+                    "that runs this server"
+                )
+        dotenv_logger = logging.getLogger("dotenv.main")
+        collector = _DotenvDiagnostics()
+        saved_propagate, saved_level = dotenv_logger.propagate, dotenv_logger.level
+        dotenv_logger.addHandler(collector)
+        dotenv_logger.propagate = False
+        dotenv_logger.setLevel(logging.WARNING)
+        try:
+            values = dotenv_values(stream=stream, interpolate=False)
+        except UnicodeDecodeError:
+            raise RegistryError(f"--env-file is not UTF-8 text ({shown})") from None
+        except OSError as exc:
+            raise RegistryError(f"--env-file could not be read ({shown}): {exc.__class__.__name__}") from None
+        finally:
+            dotenv_logger.removeHandler(collector)
+            dotenv_logger.propagate = saved_propagate
+            dotenv_logger.setLevel(saved_level)
+    outcome.parser_lines = collector.lines
+
+    labels: list[str] = []
+    others = 0
+    for name, value in values.items():
+        if name == ENTITIES_FILE_ENV:
+            if entities_flag or name in os.environ or value is None:
+                continue
+            try:
+                if "\x00" in value:
+                    raise ValueError
+                _assign(name, value)
+            except Exception:  # noqa: BLE001  (the operating system's error text is never shown)
+                raise RegistryError(
+                    f"--env-file: {ENTITIES_FILE_ENV} could not be applied (NUL or an unassignable value)"
+                ) from None
+            continue
+        if _TOKEN_NAME_RE.fullmatch(name):
+            if name in os.environ or value is None:
+                continue
+            try:
+                if "\x00" in value:
+                    raise ValueError
+                _assign(name, value)
+            except Exception:  # noqa: BLE001  (this binding only; the entities using it have no token)
+                outcome.failed_tokens.append(name)
+            continue
+        label = _ignored_label(name, documents_flag=documents_flag)
+        if label is None:
+            others += 1
+        elif label not in labels:
+            labels.append(label)
+    fixed_order = [
+        _ignored_label(n, documents_flag=documents_flag)
+        for n in (ALLOW_DOCUMENTS_ENV, "MERCURY_API_BASE", *_NAMED_IGNORED_ANY_CASE, *_NAMED_IGNORED_EXACT)
+    ]
+    labels.sort(key=fixed_order.index)
+    ignored = _ignored_keys_warning(labels, others)
+    if ignored:
+        outcome.warnings.append(ignored)
+    return outcome
+
+
 def load_startup_config(
     args: argparse.Namespace, *, prog: str
 ) -> tuple[Registry, str] | int:
@@ -1262,17 +1438,27 @@ def load_startup_config(
 
     Shared by the server and the keepalive CLI so every startup error path
     (missing or malformed registry, non-string YAML keys, unreadable files,
-    a disallowed API host) is a one-line message with exit status 2, never
-    a traceback. Also prints one warning line per configured token that does
-    not carry the documented ``secret-token:`` prefix, and one line naming
-    the proxy, CA and key-log settings found in the environment, which the
-    API transport does not use (:func:`~mercury_multiorg_mcp.client.ignored_environment`).
+    an --env-file that cannot be read as UTF-8, a disallowed API host) is a
+    one-line message with exit status 2, never a traceback. Warnings wait for
+    the fatal checks: on success it prints the --env-file warnings (mode,
+    owner, ignored keys, bindings not applied, python-dotenv's line-number
+    diagnostics), one warning line per configured token that this server will
+    not send or that lacks the documented ``secret-token:`` prefix, and one
+    line naming the proxy, CA and key-log settings found in the environment,
+    which the API transport does not use
+    (:func:`~mercury_multiorg_mcp.client.ignored_environment`).
     """
+    env_file: _EnvFile | None = None
     try:
         if args.env_file:
             if not os.path.isfile(args.env_file):
-                raise RegistryError(f"--env-file is not a readable file: {args.env_file}")
-            load_dotenv(args.env_file, override=False)
+                raise RegistryError(f"--env-file is not a readable file: {safe_text(args.env_file)}")
+            if os.environ.get(_DOTENV_DISABLED_ENV, "").casefold() not in _DOTENV_TRUE:
+                env_file = _read_env_file(
+                    args.env_file,
+                    entities_flag=bool(args.entities),
+                    documents_flag=hasattr(args, "allow_documents"),
+                )
         path = Registry.resolve_path(args.entities)
         registry = Registry.from_path(path)
         api_base = validate_api_base(args.api_base or api_base_from_env(), allow_custom=bool(args.allow_custom_api_base))
@@ -1280,9 +1466,10 @@ def load_startup_config(
         print(f"{prog}: {redact(str(exc))}", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001  (any other startup failure: still one line, exit 2, no traceback)
-        print(f"{prog}: startup failed ({exc.__class__.__name__}): {redact(str(exc))}", file=sys.stderr)
+        print(f"{prog}: startup failed ({exc.__class__.__name__}): {safe_text(redact(str(exc)))}", file=sys.stderr)
         return 2
-    for line in registry.token_shape_warnings():
+    held = env_file.held_warnings(registry) if env_file is not None else []
+    for line in held + registry.token_shape_warnings():
         print(f"{prog}: {line}", file=sys.stderr)
     found = ignored_environment()
     if found:
@@ -1324,7 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
     quiet_http_loggers()
     # stdout is the MCP channel; only stderr may carry diagnostics.
     print(
-        f"mercury-multiorg-mcp {__version__}: {len(registry)} entities from {registry.source}, "
+        f"mercury-multiorg-mcp {__version__}: {len(registry)} entities from {safe_text(registry.source or '')}, "
         f"api_base={api_base}, documents={'enabled' if allow_documents else 'disabled'}, stdio",
         file=sys.stderr,
     )

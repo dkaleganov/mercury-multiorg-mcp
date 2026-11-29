@@ -29,6 +29,14 @@ REDACTED = "[REDACTED]"
 TOKEN_PREFIX = "secret-token:"
 
 
+def safe_text(text: str) -> str:
+    """``text`` with every non-printable character shown as its escape (``\\n``, ``\\x1b``, ``\\u202e``).
+
+    For operator-supplied paths in diagnostics, so each one stays on one line.
+    """
+    return "".join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in text)
+
+
 def sendable_token(value: str) -> bool:
     """This server's send policy for a token: after trimming, every character is visible ASCII (0x21 to 0x7E).
 

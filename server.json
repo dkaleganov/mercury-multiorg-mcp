@@ -29,7 +29,7 @@
         {
           "type": "named",
           "name": "--env-file",
-          "description": "Optional private dotenv file loaded before tokens are resolved; existing environment variables win. Without this flag no dotenv file is read.",
+          "description": "Optional private dotenv file. Only its MERCURY_TOKEN_* lines and MERCURY_ENTITIES_FILE are applied, literally, and existing environment variables win. Without this flag no dotenv file is read.",
           "format": "filepath",
           "isRequired": false,
           "placeholder": "/private/path/mercury.env"
@@ -51,14 +51,14 @@
         },
         {
           "name": "MERCURY_API_BASE",
-          "description": "Mercury API host. Allowed without extra flags: https://api.mercury.com, https://api-sandbox.mercury.com (with sandbox tokens), or a loopback mock.",
+          "description": "Mercury API host. Allowed without extra flags: https://api.mercury.com, https://api-sandbox.mercury.com (with sandbox tokens), or a loopback mock. Read from the real environment only; an --env-file cannot set it.",
           "default": "https://api.mercury.com",
           "isRequired": false,
           "isSecret": false
         },
         {
           "name": "MERCURY_ALLOW_DOCUMENTS",
-          "description": "Set to true to register get_statement_pdf and get_invoice_pdf, which return statement and invoice PDFs unredacted. Off by default.",
+          "description": "Set to true to register get_statement_pdf and get_invoice_pdf, which return statement and invoice PDFs unredacted. Off by default. Read from the real environment only; an --env-file cannot set it.",
           "format": "boolean",
           "default": "false",
           "isRequired": false,

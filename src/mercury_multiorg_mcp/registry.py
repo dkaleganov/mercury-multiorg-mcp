@@ -32,6 +32,7 @@ from .errors import (
     MissingTokenError,
     RegistryError,
     UnknownEntityError,
+    safe_text,
     sendable_token,
     token_suffix,
 )
@@ -145,20 +146,25 @@ class Registry:
     @classmethod
     def from_path(cls, path: str | os.PathLike[str]) -> Registry:
         p = Path(path).expanduser()
-        if not p.is_file():
-            raise RegistryError(f"Entity registry file not found: {p}")
+        shown = safe_text(str(p))  # a path with control characters still prints on one line
+        try:
+            is_file = p.is_file()
+        except (OSError, ValueError):  # e.g. an embedded NUL
+            is_file = False
+        if not is_file:
+            raise RegistryError(f"Entity registry file not found: {shown}")
         try:
             text = p.read_text(encoding="utf-8")
         except OSError as exc:
-            raise RegistryError(f"Entity registry could not be read ({p}): {exc.__class__.__name__}") from None
+            raise RegistryError(f"Entity registry could not be read ({shown}): {exc.__class__.__name__}") from None
         except UnicodeDecodeError:
-            raise RegistryError(f"Entity registry is not UTF-8 text ({p})") from None
+            raise RegistryError(f"Entity registry is not UTF-8 text ({shown})") from None
         try:
             data = yaml.safe_load(text)
         except yaml.YAMLError as exc:
-            raise RegistryError(f"Entity registry is not valid YAML ({p}): {_yaml_problem(exc)}") from None
+            raise RegistryError(f"Entity registry is not valid YAML ({shown}): {_yaml_problem(exc)}") from None
         except (ValueError, RecursionError, OverflowError) as exc:
-            raise RegistryError(f"Entity registry could not be parsed ({p}): {exc.__class__.__name__}") from None
+            raise RegistryError(f"Entity registry could not be parsed ({shown}): {exc.__class__.__name__}") from None
         return cls.from_mapping(data, source=str(p))
 
     @classmethod

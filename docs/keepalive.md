@@ -32,7 +32,15 @@ uvx --from 'git+https://github.com/dkaleganov/mercury-multiorg-mcp@<FULL_COMMIT_
 
 Same configuration conventions as the server: `--entities PATH` or
 `MERCURY_ENTITIES_FILE`, optional `--env-file PATH` (only then is a dotenv
-file read; existing env vars win), optional `--api-base URL` or
+file read; it applies only `MERCURY_TOKEN_*` lines and the optional
+`MERCURY_ENTITIES_FILE`, literally, existing env vars win even when empty,
+every other key is ignored with one warning line, and on POSIX a file with
+group or other permission bits, or owned by another user, gets a warning
+too; `PYTHON_DOTENV_DISABLED` set to `1`, `true`, `t`, `yes` or `y` in any
+case turns the file off, while `0` leaves it on; a token binding that
+cannot be applied, a NUL in its value say, leaves every entity using that
+variable without a token while the others keep theirs), optional
+`--api-base URL` or
 `MERCURY_API_BASE` (production, `https://api-sandbox.mercury.com`, or a
 loopback mock; any other host needs `--allow-custom-api-base` on the
 command line). A configured token without the documented `secret-token:`

@@ -341,7 +341,18 @@ stdio only; the server never opens a network listener.
   only. A dotenv file is loaded solely when `--env-file <path>` is passed
   (existing env vars win). There is no implicit `.env` search: python-dotenv's
   default walks up from the installed package directory, which under `uvx`
-  or a clone would read unrelated `.env` files.
+  or a clone would read unrelated `.env` files. Since v0.1.9 the file
+  applies only `MERCURY_TOKEN_*` names and `MERCURY_ENTITIES_FILE`, parsed
+  once from the stream whose descriptor was `fstat`-checked, with
+  `interpolate=False`; every other key is ignored and only fixed setting
+  names are printed; mode and owner are warned about separately on POSIX;
+  `PYTHON_DOTENV_DISABLED` (python-dotenv's true spellings) means no open;
+  a token binding with NUL or a failed assignment is skipped alone, and
+  every alias of that variable shares the result; all warnings and
+  python-dotenv's line diagnostics wait until the file, the registry and
+  the API base have passed, so a fatal problem prints one safe line (exit
+  2). The documents gate comes only from `--allow-documents` or the real
+  environment.
 - `--api-base` / `MERCURY_API_BASE` must be `https://api.mercury.com`,
   `https://api-sandbox.mercury.com`, or loopback (plain `http://` only
   there) unless `--allow-custom-api-base` is passed. Anything else is a

@@ -27,7 +27,7 @@ What leaves this server falls into four classes, and the guarantees differ:
 | **Structured fields** | Every key of every object in a tool result | Allowlisted at every level: each object, and each nested object inside it, is projected through an explicit allowlist copied from the live schema. A key that is not listed does not leave the server, at any depth. Account numbers and tax ids appear only as their last four digits; routing numbers, counterparty bank details, postal addresses, card expiry, presigned download URLs, invoice pay-page slugs, webhook receiver URLs, and webhook signing secrets are never returned. |
 | **Tool errors** | The text of an `is_error` result | Upstream HTTP-status errors contain the status, a masked endpoint label and a fixed hint. Validation and configuration errors use their own actionable formats. Resolved known-token values of at least eight characters are scrubbed. Nothing from Mercury's response body or headers is quoted, and no argument you passed is echoed (an invalid id is reported as "invalid id format"). Argument-validation failures (a wrong type, a missing required argument) are rendered by this server as the field path and the expected type only, for example `year: expected an integer (int_parsing)`; the MCP SDK's own rendering, which quotes the value you passed, never reaches the client. |
 | **Free-text fields** | Transaction memos, counterparty names, bank descriptions, invoice memos and notes, attachment file names, customer and user names | Returned verbatim. They are third-party text and can contain anything, including instructions aimed at the model and identifiers typed by a human. Treat every tool result as untrusted data, never as instructions. |
-| **Documents** | Statement and invoice PDFs from `get_statement_pdf` / `get_invoice_pdf` | **Verbatim and unredacted**, opt-in only. A statement PDF contains the full account number, routing number, address, and every transaction. The two tools exist only when the server is started with `--allow-documents` (or `MERCURY_ALLOW_DOCUMENTS=1`); `server_info.documents_enabled` reports the setting. The body must arrive as `application/pdf` (or `application/octet-stream`), start with `%PDF-`, and carry a `%%EOF` marker within the last 2 KiB once trailing PDF whitespace is ignored; anything else is a clean error. That is an envelope check, not PDF parsing: a document that passes it can still be malformed inside, and the bytes are returned exactly as received. |
+| **Documents** | Statement and invoice PDFs from `get_statement_pdf` / `get_invoice_pdf` | **Verbatim and unredacted**, opt-in only. A statement PDF contains the full account number, routing number, address, and every transaction. The two tools exist only when the server is started with `--allow-documents` or with `MERCURY_ALLOW_DOCUMENTS` set to a true value in its own environment (an `--env-file` cannot set it); `server_info.documents_enabled` reports the setting. The body must arrive as `application/pdf` (or `application/octet-stream`), start with `%PDF-`, and carry a `%%EOF` marker within the last 2 KiB once trailing PDF whitespace is ignored; anything else is a clean error. That is an envelope check, not PDF parsing: a document that passes it can still be malformed inside, and the bytes are returned exactly as received. |
 
 The rest of the model:
 
@@ -169,27 +169,35 @@ uvx --from 'git+https://github.com/dkaleganov/mercury-multiorg-mcp@<FULL_COMMIT_
    that launches the server ([`.env.example`](https://github.com/dkaleganov/mercury-multiorg-mcp/blob/v0.1.8/.env.example) shows the names). Configuration
    is read from process environment variables only; **no `.env` file is
    read unless you pass `--env-file <path>`**, so nothing is picked up by
-   accident from the repo, your home directory, or a `uvx` cache.
-4. Optional: `MERCURY_API_BASE=https://api-sandbox.mercury.com` with
-   sandbox-created tokens.
-5. Optional: `--allow-documents` (or `MERCURY_ALLOW_DOCUMENTS=1`) to register
-   the two PDF tools. Leave it off unless the session really needs
-   unredacted documents.
+   accident from the repo, your home directory, or a `uvx` cache. An
+   `--env-file` applies only `MERCURY_TOKEN_*` lines and the optional
+   `MERCURY_ENTITIES_FILE`, literally (`${VAR}` is not expanded), and
+   variables already set in the environment win, even when empty. Keep the
+   file private: owned by the user that runs the server, with no group or
+   other permission bits (for example `chmod 600`).
+4. Optional: `--api-base https://api-sandbox.mercury.com` (or
+   `MERCURY_API_BASE` in the real environment; an `--env-file` cannot set
+   it) with sandbox-created tokens.
+5. Optional: `--allow-documents` (or `MERCURY_ALLOW_DOCUMENTS=1` in the real
+   environment; an `--env-file` cannot set it) to register the two PDF
+   tools. Leave it off unless the session really needs unredacted
+   documents.
 
 ### Command line
 
 | Flag / env var | Meaning |
 | --- | --- |
 | `--entities PATH` / `MERCURY_ENTITIES_FILE` | Entity registry YAML. Required (flag wins over env var); there is no implicit default. |
-| `--env-file PATH` | Load this dotenv file before resolving tokens. Existing env vars win. Without the flag no dotenv file is read from anywhere. |
-| `--api-base URL` / `MERCURY_API_BASE` | Mercury API host, default `https://api.mercury.com`. Allowed: production, `https://api-sandbox.mercury.com`, or plain `http://` on `localhost` / `127.0.0.1` for mocks. |
+| `--env-file PATH` | Load `MERCURY_TOKEN_*` lines and optionally `MERCURY_ENTITIES_FILE` from this dotenv file before resolving tokens. Values are literal: dotenv quoting applies and `${VAR}` is not expanded. Existing environment variables win, even when empty. Every other key is ignored with a warning, and on POSIX a file with group or other permission bits, or owned by another user, gets a warning too. A file that cannot be read as UTF-8 stops startup. `PYTHON_DOTENV_DISABLED` in the environment still turns the file off. Without the flag no dotenv file is read from anywhere. |
+| `--api-base URL` / `MERCURY_API_BASE` | Mercury API host, default `https://api.mercury.com`. Allowed: production, `https://api-sandbox.mercury.com`, or plain `http://` on `localhost` / `127.0.0.1` for mocks (real environment only; an `--env-file` cannot set it). |
 | `--allow-custom-api-base` | Permit any other `https://` host. Never set this from an environment variable; it exists so a custom host is always a deliberate command-line choice. |
-| `--allow-documents` / `MERCURY_ALLOW_DOCUMENTS=1` | Register `get_statement_pdf` and `get_invoice_pdf` (documents are returned unredacted). Off by default: 24 tools without it, 26 with it. |
+| `--allow-documents` / `MERCURY_ALLOW_DOCUMENTS=1` | Register `get_statement_pdf` and `get_invoice_pdf` (documents are returned unredacted). Off by default: 24 tools without it, 26 with it (real environment only; an `--env-file` cannot set it). |
 | `--version` | Print the package version and exit. |
 
 Startup problems (missing or malformed registry, invalid YAML, unreadable
-file, bad API base) print one line to stderr and exit with status 2. Stdout
-is reserved for the MCP protocol.
+file, an `--env-file` that is not UTF-8, bad API base) print one line to
+stderr and exit with status 2; warnings print only once startup has
+passed those checks. Stdout is reserved for the MCP protocol.
 
 Mercury deletes an API token after 45 days of inactivity (the token
 inactivity clock) and separately downgrades permissions unused for 45 days.
@@ -222,8 +230,12 @@ your shell; a literal token in a config file is a secret on disk), or a
 private dotenv file. A private dotenv file passed with
 `--env-file /private/path/mercury.env` avoids client-specific placeholder
 expansion. The client host must be able to read it; existing process
-environment variables win. Keep the registry and the dotenv file outside
-any repository and readable only by your user.
+environment variables win. The file applies only `MERCURY_TOKEN_*` lines
+and the optional `MERCURY_ENTITIES_FILE`, literally; every other key is
+ignored with a warning, and the documents gate and the API base come only
+from the command line or the real environment. Keep the registry and the
+dotenv file outside any repository, owned by the user that runs the
+server, with no group or other permission bits (for example `chmod 600`).
 
 ### Claude Code (`.mcp.json`)
 
@@ -380,7 +392,7 @@ rows the walk dropped). Full field-by-field reference:
 | `list_tax_docs` | `entity` | tax-form attachments per recipient, plus `recipients_without_docs` |
 | `get_org` | `entity` | id, legal name, DBAs, kind, subscription tier, billing cadence, `einLast4` |
 | `list_statements` | `entity`, `account_id`, `start?`, `end?`, `limit=100` | statement metadata in Mercury API `desc` order (masked account number and EIN, `transactionCount`) |
-| `get_statement_pdf` (opt-in) | `entity`, `statement_id` | the statement PDF as an embedded blob (≤ 10 MB), **unredacted**; only with `--allow-documents` |
+| `get_statement_pdf` (opt-in) | `entity`, `statement_id` | the statement PDF as an embedded blob (≤ 10 MB), **unredacted**; only with `--allow-documents` or `MERCURY_ALLOW_DOCUMENTS` set to a true value in the server's own environment |
 | `list_treasury` | `entity` | treasury accounts with balances and monthly net returns |
 | `list_treasury_transactions` | `entity`, `treasury_id`, `start?`, `end?`, `limit=100` | treasury ledger rows in Mercury API `desc` order; with a date window the whole ledger is walked, filtered, and sorted by `canonicalDay` newest first |
 | `list_treasury_statements` | `entity`, `treasury_id`, `document_type?` | treasury statements and tax documents (metadata) |
@@ -392,7 +404,7 @@ rows the walk dropped). Full field-by-field reference:
 | `list_customers` | `entity` | AR customers: id, name, email, `deletedAt` |
 | `list_invoices` | `entity`, `status?`, `start?`, `end?`, `limit=100` | AR invoices (filters applied client-side after a full walk) |
 | `get_invoice` | `entity`, `invoice_id` | one invoice with service period and line items |
-| `get_invoice_pdf` (opt-in) | `entity`, `invoice_id` | the invoice PDF as an embedded blob (≤ 10 MB), **unredacted**; only with `--allow-documents` |
+| `get_invoice_pdf` (opt-in) | `entity`, `invoice_id` | the invoice PDF as an embedded blob (≤ 10 MB), **unredacted**; only with `--allow-documents` or `MERCURY_ALLOW_DOCUMENTS` set to a true value in the server's own environment |
 | `list_invoice_attachments` | `entity`, `invoice_id` | attachment ids and file names (no URLs) |
 | `list_users` | `entity` | users: id, first and last name, email, role |
 | `list_events` | `entity`, `since?`, `resource_type?`, `limit=100` | change events in Mercury API `desc` order; with `since` the whole 90-day feed is walked, filtered, and sorted by `occurredAt` newest first; patches re-projected per resource allowlist |
