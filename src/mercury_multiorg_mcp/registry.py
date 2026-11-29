@@ -19,13 +19,22 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from .errors import TOKEN_PREFIX, MissingTokenError, RegistryError, UnknownEntityError, token_suffix
+from .errors import (
+    TOKEN_PREFIX,
+    InvalidTokenError,
+    MissingTokenError,
+    RegistryError,
+    UnknownEntityError,
+    sendable_token,
+    token_suffix,
+)
 
 ENTITIES_FILE_ENV = "MERCURY_ENTITIES_FILE"
 
@@ -184,31 +193,47 @@ class Registry:
         except KeyError:
             raise UnknownEntityError(key, self.keys) from None
 
-    def resolve_token(self, key: str) -> str:
-        """Read the token for ``key`` from its env var. Raises per-entity errors only."""
+    def resolve_token(self, key: str, *, environ: Mapping[str, str] | None = None) -> str:
+        """Read the token for ``key`` from its env var (``environ``, default the process environment).
+
+        Raises per-entity errors only: :class:`MissingTokenError` for an
+        unset or blank value, :class:`InvalidTokenError` for a value that is
+        not visible ASCII after trimming (v0.1.9).
+        """
         entity = self.get(key)
-        value = os.environ.get(entity.token_env, "")
+        value = (os.environ if environ is None else environ).get(entity.token_env, "")
         if not value.strip():
             raise MissingTokenError(key, entity.token_env)
+        if not sendable_token(value):
+            raise InvalidTokenError(key, entity.token_env)
         return value.strip()
 
-    def token_status(self, key: str) -> bool:
-        """True if the env var for ``key`` is set and non-blank. Never returns the value."""
+    def token_status(self, key: str, *, environ: Mapping[str, str] | None = None) -> bool:
+        """True if the env var for ``key`` is set and non-blank. Never returns the value; does not check the token."""
         entity = self.get(key)
-        return bool(os.environ.get(entity.token_env, "").strip())
+        return bool((os.environ if environ is None else environ).get(entity.token_env, "").strip())
 
-    def token_shape_warnings(self) -> list[str]:
-        """One warning line per configured token that does not look like a Mercury API token.
+    def token_shape_warnings(self, *, environ: Mapping[str, str] | None = None) -> list[str]:
+        """One warning line per configured token that this server will not send or that lacks the documented prefix.
 
-        Mercury tokens start with the documented ``secret-token:`` prefix.
-        A configured value without it is usually a copy-paste mistake or the
-        wrong secret in the env var. The line names the entity and the env
-        var and shows at most the last four characters of the value.
+        A value that is not visible ASCII after trimming gets the character
+        warning, which quotes nothing of the value and takes precedence.
+        Otherwise a value without Mercury's ``secret-token:`` prefix (usually
+        a copy-paste mistake or the wrong secret in the env var) gets the
+        prefix warning, which shows at most the last four characters.
         """
+        env = os.environ if environ is None else environ
         warnings: list[str] = []
         for entity in self._entities.values():
-            value = os.environ.get(entity.token_env, "").strip()
-            if value and not value.startswith(TOKEN_PREFIX):
+            value = env.get(entity.token_env, "").strip()
+            if not value:
+                continue
+            if not sendable_token(value):
+                warnings.append(
+                    f"warning: entity {entity.key!r}: {entity.token_env} contains a space, a control character or a "
+                    "non-ASCII character; calls for this entity will fail until it is fixed"
+                )
+            elif not value.startswith(TOKEN_PREFIX):
                 warnings.append(
                     f"warning: entity {entity.key!r}: {entity.token_env} does not look like a Mercury API token "
                     f"(expected the documented {TOKEN_PREFIX!r} prefix; value ends with ...{token_suffix(value)})"

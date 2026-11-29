@@ -327,7 +327,10 @@ def build_server(
             token = registry.resolve_token(entity)
         except MercuryMultiOrgError as exc:
             raise ToolError(redact(str(exc))) from None
-        return make_client(token)
+        try:
+            return make_client(token)
+        except Exception as exc:  # noqa: BLE001  (any set-up failure: the class name only, never its text)
+            raise ToolError(f"[{entity}] could not set up the Mercury client ({type(exc).__name__})") from None
 
     async def _call(entity: str, fn: Callable[[MercuryClient], Any]) -> Any:
         """The single tool-error boundary: run ``fn(client)`` for ``entity``.

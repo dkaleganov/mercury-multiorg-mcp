@@ -73,7 +73,12 @@ and follows the row rules of `reportable_totals` below. A declared length
 above a cap is refused before reading, without quoting the header. A
 report total that cannot be represented exactly in cents, and an
 unclassified amount that cannot be returned exactly, have their own fixed
-report errors. On the wire each deliberate tool error reads
+report errors. A client that cannot be set up reports the validated entity
+and the exception class: `[<entity>] could not set up the Mercury client
+(<class>)`. A token that, after trimming, contains a space, a control
+character or a non-ASCII character is never sent, and that entity's calls
+fail with a fixed message naming its environment variable. On the wire each
+deliberate tool error reads
 `Error executing tool <name>: ` followed by the fixed text. These fixed
 errors cover the paths listed here; the SDK can still log an exception it
 does not expect.
@@ -171,6 +176,9 @@ Reads the registry only; no Mercury request.
 ```text
 entities[]   entity, display_name, token_configured (bool; never the value)
 ```
+
+`token_configured` means the entity's environment variable is set and not
+blank; it does not check that the token works or that it can be sent.
 
 ### `server_info()`
 

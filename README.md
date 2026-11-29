@@ -46,8 +46,16 @@ The rest of the model:
   characters; a shorter configured value is not literal-scrubbed (the
   `secret-token:` shape scrub and the `Authorization` header scrub still
   apply, and no message quotes upstream or caller data in the first
-  place). At startup the server warns, per entity, when a configured value
-  does not carry Mercury's documented `secret-token:` prefix.
+  place). At startup both CLIs warn, per entity, when a configured value
+  lacks Mercury's documented `secret-token:` prefix (a warning only; the
+  value is still sent, and the warning shows up to its last four
+  characters), and when, after surrounding whitespace is trimmed, it
+  contains a space, a control character or a non-ASCII character such as a
+  pasted typographic quote. Such a token is never sent: that entity's calls
+  fail with a fixed message naming its environment variable, and the other
+  entities keep working. A value with both problems gets only the character
+  warning. `token_configured` means the variable is set and not blank; it
+  does not check the token.
 - **Only Mercury hosts.** The CLIs accept `--api-base` / `MERCURY_API_BASE`
   values of `https://api.mercury.com`, `https://api-sandbox.mercury.com`,
   or a loopback host (`localhost`, `127.0.0.1`, `::1`) over `http://` or

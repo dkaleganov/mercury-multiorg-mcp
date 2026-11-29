@@ -329,6 +329,14 @@ stdio only; the server never opens a network listener.
   a crash, and must not affect other entities. Both CLIs warn at startup,
   per entity, when a configured token lacks the `secret-token:` prefix
   (last four characters only).
+- Token characters (v0.1.9): `sendable_token` (errors.py) is this server's
+  send policy: after trimming, every character is visible ASCII (0x21 to
+  0x7E). `resolve_token` raises `InvalidTokenError` otherwise, the
+  `MercuryClient` constructor raises `ValueError`, the startup warning
+  quotes none of the value and takes precedence over the prefix warning,
+  and `_client_for` turns any client set-up exception into a fixed
+  per-entity `ToolError` naming the class only. The keepalive isolates
+  entities: each failure is one `FAIL` line for that entity.
 - Dotenv policy: configuration is read from process environment variables
   only. A dotenv file is loaded solely when `--env-file <path>` is passed
   (existing env vars win). There is no implicit `.env` search: python-dotenv's

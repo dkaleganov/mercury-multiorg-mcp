@@ -28,7 +28,7 @@ import anyio
 
 from . import __version__
 from .client import MercuryClient
-from .errors import MercuryAPIError, MercuryMultiOrgError, MissingTokenError, redact
+from .errors import InvalidTokenError, MercuryAPIError, MercuryMultiOrgError, MissingTokenError, redact
 from .registry import Registry
 from .server import install_redacting_excepthooks, install_redacting_logging, load_startup_config, quiet_http_loggers
 
@@ -77,15 +77,28 @@ def _one_line(text: str, limit: int = 160) -> str:
 
 
 async def _touch(entity: str, registry: Registry, make_client: ClientFactory, api_base: str) -> tuple[bool, str]:
-    """Return (ok, detail) for one entity. ``detail`` is safe to print."""
+    """Return (ok, detail) for one entity. ``detail`` is safe to print.
+
+    Each failure stays with its entity (v0.1.9): a token that resolves to a
+    value this server will not send, a client that cannot be constructed,
+    and an unexpected exception from the ping or the client's exit each give
+    a fixed line naming at most an exception class. ``BaseException``
+    (cancellation, interrupt) still propagates.
+    """
     try:
         token = registry.resolve_token(entity)
     except MissingTokenError as exc:
         return False, f"no token configured ({exc.token_env} unset)"
+    except InvalidTokenError as exc:
+        return False, f"token in {exc.token_env} was not sent: it contains a space, a control character or a non-ASCII character"
     except MercuryMultiOrgError as exc:
         return False, _one_line(str(exc))
     try:
-        async with make_client(token, api_base) as client:
+        client = make_client(token, api_base)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"could not set up the Mercury client ({type(exc).__name__})"
+    try:
+        async with client:
             status = await client.ping()
     except MercuryAPIError as exc:
         if exc.status_code is not None:
@@ -93,6 +106,8 @@ async def _touch(entity: str, registry: Registry, make_client: ClientFactory, ap
         return False, _one_line(redact(str(exc), token))
     except MercuryMultiOrgError as exc:
         return False, _one_line(redact(str(exc), token))
+    except Exception as exc:  # noqa: BLE001
+        return False, f"unexpected error ({type(exc).__name__})"
     return True, f"HTTP {status}"
 
 

@@ -29,6 +29,18 @@ REDACTED = "[REDACTED]"
 TOKEN_PREFIX = "secret-token:"
 
 
+def sendable_token(value: str) -> bool:
+    """This server's send policy for a token: after trimming, every character is visible ASCII (0x21 to 0x7E).
+
+    The available Mercury documentation specifies the ``secret-token:``
+    prefix and no full token alphabet (DOCS, 2026-11-29), and h11's header
+    grammar accepts most ASCII control characters, so this check is the
+    package's own, applied before httpx and h11 see the header. A blank value
+    is the blank check's business (``MissingTokenError``).
+    """
+    return all("\x21" <= ch <= "\x7e" for ch in value.strip())
+
+
 def token_suffix(token: str | None) -> str:
     """Return the last four characters of a token, never more."""
     if not token:
@@ -97,6 +109,23 @@ class ExactValueError(MercuryMultiOrgError):
     field or a map by its declared name and integer indexes, never a value
     or a dynamic key. Tools prefix it with the validated entity key.
     """
+
+
+class InvalidTokenError(MercuryMultiOrgError):
+    """The env var named by a registry entry holds a token this server will not send (v0.1.9).
+
+    Per entity, like :class:`MissingTokenError`. The message names the
+    entity and the variable and nothing of the value.
+    """
+
+    def __init__(self, entity: str, token_env: str) -> None:
+        self.entity = entity
+        self.token_env = token_env
+        super().__init__(
+            f"Entity {entity!r} has an API token this server will not send: environment variable {token_env} "
+            "contains a space, a control character or a non-ASCII character (for example a typographic quote). "
+            "Copy the token into it again."
+        )
 
 
 class MercuryAPIError(MercuryMultiOrgError):

@@ -36,7 +36,12 @@ file read; existing env vars win), optional `--api-base URL` or
 `MERCURY_API_BASE` (production, `https://api-sandbox.mercury.com`, or a
 loopback mock; any other host needs `--allow-custom-api-base` on the
 command line). A configured token without the documented `secret-token:`
-prefix produces a warning line on stderr (last four characters only). Like
+prefix produces a warning line on stderr (last four characters only). A
+token that, after surrounding whitespace is trimmed, contains a space, a
+control character or a non-ASCII character (a pasted typographic quote,
+say) produces a different warning that quotes none of it, takes precedence
+over the prefix warning, and is never sent: that entity's line is a `FAIL`
+naming its environment variable. Like
 the server, the keepalive connects to the API host directly, without proxy,
 CA or key-log settings from the environment, and prints the same warning
 line on stderr when such settings are present.
@@ -51,7 +56,16 @@ aggregate failure line):
 2026-09-12T17:00:00Z OK acme_main HTTP 200
 2026-09-12T17:00:01Z FAIL acme_ops no token configured (MERCURY_TOKEN_ACME_OPS unset)
 2026-09-12T17:00:02Z FAIL acme_main HTTP 401
+2026-09-12T17:00:03Z FAIL acme_main token in MERCURY_TOKEN_ACME_MAIN was not sent: it contains a space, a control character or a non-ASCII character
+2026-09-12T17:00:04Z FAIL acme_main HTTP 302
 ```
+
+The run visits each entity in order and pings each one whose token
+resolves and whose client can be set up; a failure for one entity never
+stops the others. A client that cannot be set up gives `could not set up
+the Mercury client (<exception class>)`, and an unexpected error during the
+ping gives `unexpected error (<exception class>)`. Any status outside 2xx is
+a failure: a redirect that reaches the client prints its HTTP status.
 
 Exit status:
 

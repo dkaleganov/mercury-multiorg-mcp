@@ -72,7 +72,7 @@ import anyio
 import certifi
 import httpx
 
-from .errors import IncompletePaginationError, MercuryAPIError, redact, token_suffix
+from .errors import IncompletePaginationError, MercuryAPIError, redact, sendable_token, token_suffix
 from .exact import ExactReal, exact_value, plain
 
 DEFAULT_API_BASE = "https://api.mercury.com"
@@ -421,6 +421,10 @@ class MercuryClient:
         if not token or not token.strip():
             raise ValueError("token must be a non-empty string")
         self._token = token.strip()
+        if not sendable_token(self._token):
+            # The same send policy as the registry (visible ASCII only): httpx
+            # would otherwise fail while encoding the header, or send it.
+            raise ValueError("token contains a space, a control character or a non-ASCII character")
         base = validate_api_base(api_base or api_base_from_env(), allow_custom=True)
         self.base_url = base + API_PREFIX
         self.max_retries = max(0, int(max_retries))
