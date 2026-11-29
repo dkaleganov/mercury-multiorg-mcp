@@ -371,7 +371,12 @@ any other exception reaches the client only as "Error executing tool".
 httpx, pydantic>=2, pyyaml, python-dotenv. Pin all versions.
 certifi is a direct dependency with a floor (`certifi>=2026.10.19`, v0.1.9)
 and no ceiling: its releases are CA trust updates, and a ceiling would keep
-an environment on a bundle that still trusts a distrusted root.
+an environment on a bundle that still trusts a distrusted root. The API
+client is built with `trust_env=False` and the context of `tls_context()`
+(`ssl.SSLContext(PROTOCOL_TLS_CLIENT)` plus `load_verify_locations` with
+certifi, the 3.13 verify flags on 3.13+), so no proxy, CA or key-log
+variable reaches the transport; `ignored_environment()` reports their
+presence for one startup warning in both CLIs.
 Before scaffolding or changing SDK usage, read the MCP quickstart at
 modelcontextprotocol.io and the python-sdk README on GitHub; where they
 contradict this file, they win, and the discrepancy gets a code comment. Do

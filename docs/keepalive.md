@@ -36,7 +36,10 @@ file read; existing env vars win), optional `--api-base URL` or
 `MERCURY_API_BASE` (production, `https://api-sandbox.mercury.com`, or a
 loopback mock; any other host needs `--allow-custom-api-base` on the
 command line). A configured token without the documented `secret-token:`
-prefix produces a warning line on stderr (last four characters only).
+prefix produces a warning line on stderr (last four characters only). Like
+the server, the keepalive connects to the API host directly, without proxy,
+CA or key-log settings from the environment, and prints the same warning
+line on stderr when such settings are present.
 
 ## Output
 

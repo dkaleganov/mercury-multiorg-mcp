@@ -31,19 +31,33 @@ Byte limits (v0.1.1): every request declines compression
 ``Content-Encoding`` is refused before its body is read, so the caps below
 are enforced on raw wire bytes while streaming: ``MAX_DOWNLOAD_BYTES`` for
 PDFs, ``MAX_JSON_BYTES`` for JSON.
+
+Transport (v0.1.9): the client connects to its API host directly. It uses
+no proxy setting (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``, system
+proxy settings) and no CA or key-log variable (``SSL_CERT_FILE``,
+``SSL_CERT_DIR``, ``SSLKEYLOGFILE``), and it verifies HTTPS peers with the
+certifi CA bundle through :func:`tls_context`. :func:`ignored_environment`
+only reports which of those settings are present, for a startup warning.
+DOCS (2026-11-29): the reference pages say only "basic authentication over
+HTTPS"; they document no proxy, TLS-version or pinning requirement.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import random
 import re
-from collections.abc import Awaitable, Callable
+import ssl
+import sys
+import urllib.request
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
 import anyio
+import certifi
 import httpx
 
 from .errors import IncompletePaginationError, MercuryAPIError, redact, token_suffix
@@ -178,6 +192,59 @@ def _accept_rows(
     return fresh, dropped
 
 
+@functools.lru_cache(maxsize=1)
+def tls_context() -> ssl.SSLContext:
+    """The client's TLS context, built once per process from the certifi CA bundle and reused.
+
+    This is what ``ssl.create_default_context(cafile=certifi.where())`` builds
+    on the supported Pythons, without its one environment read: it never
+    consults ``SSLKEYLOGFILE`` (``keylog_filename`` stays ``None``, so no key
+    log is opened or created and a bad path cannot stop construction), and it
+    never calls ``load_default_certs`` or ``set_default_verify_paths``, so
+    OpenSSL's default verify paths, ``SSL_CERT_FILE`` and ``SSL_CERT_DIR`` play
+    no part. ``PROTOCOL_TLS_CLIENT`` sets ``CERT_REQUIRED`` and hostname
+    checking. A certifi upgrade takes effect after a restart.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if sys.version_info >= (3, 13):
+        # The two flags create_default_context adds from Python 3.13 on.
+        ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+    ctx.load_verify_locations(cafile=certifi.where())
+    return ctx
+
+
+_PROXY_SETTINGS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+_TLS_SETTINGS = ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE")
+SYSTEM_PROXY_LABEL = "system proxy settings"
+
+
+def ignored_environment(environ: Mapping[str, str] | None = None) -> list[str]:
+    """Fixed labels for the proxy, CA and key-log settings present in the environment, which the client does not use.
+
+    Order: ``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY`` (a variable of that
+    name in any case with a non-empty value, as urllib matches them), then
+    ``SSL_CERT_FILE``, ``SSL_CERT_DIR``, ``SSLKEYLOGFILE`` (set and
+    non-empty, under the platform's environment case rules), then
+    ``system proxy settings`` when no proxy variable is set and the
+    best-effort ``urllib.request.getproxies()`` lookup returns an ``http``,
+    ``https`` or ``all`` entry (an exception there gives no label).
+    ``NO_PROXY`` alone gives nothing. Only presence is read: no value is ever
+    returned, since a proxy URL can carry a password.
+    """
+    env = os.environ if environ is None else environ
+    found = [name for name in _PROXY_SETTINGS if any(key.upper() == name and value for key, value in env.items())]
+    proxy_variable_set = bool(found)
+    found += [name for name in _TLS_SETTINGS if env.get(name)]
+    if not proxy_variable_set:
+        try:
+            system = urllib.request.getproxies()
+        except Exception:  # noqa: BLE001  (best effort: a failing lookup reports nothing)
+            system = {}
+        if any(system.get(scheme) for scheme in ("http", "https", "all")):
+            found.append(SYSTEM_PROXY_LABEL)
+    return found
+
+
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _ALLOWED_HOSTS = frozenset({"api.mercury.com", "api-sandbox.mercury.com"})
 
@@ -194,7 +261,7 @@ def validate_api_base(url: str, *, allow_custom: bool = False) -> str:
     for mocks), no credentials, path, query, or fragment. Unless
     ``allow_custom`` is true the host must also be Mercury's production or
     sandbox host, or loopback: a value inherited from the environment can
-    then never point the bearer token at another destination. Raises
+    then point the bearer token only at a Mercury host or at this machine. Raises
     ``ValueError`` with a message safe to print: the rejected value is never
     echoed, since a mistyped URL can carry a credential.
     """
@@ -231,14 +298,18 @@ class MercuryClient:
             last four characters.
         api_base: Host such as ``https://api.mercury.com``; ``/api/v1`` is
             appended here. Shape-validated only: the production/sandbox
-            host allowlist is enforced where the value enters the process
-            (the CLIs, via ``--allow-custom-api-base``), so programmatic
-            callers and tests can point at a mock.
+            host allowlist applies at the CLIs (``--allow-custom-api-base``);
+            direct callers of ``MercuryClient`` and ``build_server`` can pass
+            any shape-valid base, so tests can point at a mock.
         timeout: Per-request timeout in seconds.
         max_retries: Attempts on 429/502/503/504 before giving up.
         transport: Optional ``httpx.AsyncBaseTransport`` (tests inject a
             ``MockTransport``).
         sleep: Awaitable sleep used between retries (tests inject a no-op).
+
+    The transport uses no proxy setting and no CA or key-log variable from
+    the environment (``trust_env=False``): it connects to the API host
+    directly and verifies TLS with certifi (:func:`tls_context`).
     """
 
     def __init__(
@@ -273,6 +344,8 @@ class MercuryClient:
             },
             timeout=timeout,
             transport=transport,
+            trust_env=False,
+            verify=tls_context(),
         )
 
     # -- lifecycle --------------------------------------------------------

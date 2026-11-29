@@ -48,11 +48,20 @@ The rest of the model:
   apply, and no message quotes upstream or caller data in the first
   place). At startup the server warns, per entity, when a configured value
   does not carry Mercury's documented `secret-token:` prefix.
-- **Only Mercury hosts.** `--api-base` / `MERCURY_API_BASE` must be
-  `https://api.mercury.com`, `https://api-sandbox.mercury.com`, or a
-  loopback mock, unless `--allow-custom-api-base` is passed on the command
-  line. An inherited environment variable alone can never redirect the
-  bearer token to another host.
+- **Only Mercury hosts.** The CLIs accept `--api-base` / `MERCURY_API_BASE`
+  values of `https://api.mercury.com`, `https://api-sandbox.mercury.com`,
+  or a loopback host (`localhost`, `127.0.0.1`, `::1`) over `http://` or
+  `https://`. Any other `https://` host also needs
+  `--allow-custom-api-base` on the command line, so `MERCURY_API_BASE`
+  alone can send the token only to a Mercury host or to a service on this
+  machine. The API transport connects to that host directly and verifies
+  HTTPS peers with the certifi CA bundle. It does not use proxy settings
+  (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, system proxy settings) or the
+  `SSL_CERT_FILE`, `SSL_CERT_DIR` and `SSLKEYLOGFILE` variables, and it
+  never writes TLS session keys. Both CLIs separately check whether any of
+  these settings is present and print one warning line naming them. A
+  network that requires a proxy or a private CA cannot reach Mercury
+  through this release.
 - **Byte limits on wire bytes.** Every request declines compression
   (`Accept-Encoding: identity`). JSON/PDF reads reject nonidentity encoding
   before reading. Keepalive closes bodies unread. Limits are 10 MiB

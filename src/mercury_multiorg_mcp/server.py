@@ -43,7 +43,14 @@ from pydantic import Field, ValidationError
 
 from . import __version__
 from .classify import default_threshold, summarize, validate_threshold
-from .client import MAX_DOWNLOAD_BYTES, MercuryClient, api_base_from_env, validate_api_base, validate_pdf_bytes
+from .client import (
+    MAX_DOWNLOAD_BYTES,
+    MercuryClient,
+    api_base_from_env,
+    ignored_environment,
+    validate_api_base,
+    validate_pdf_bytes,
+)
 from .errors import MercuryMultiOrgError, RegistryError, redact
 from .projections import (  # noqa: F401  (re-exported for tests and callers)
     _ACCOUNT_FIELDS,
@@ -1237,7 +1244,9 @@ def load_startup_config(
     (missing or malformed registry, non-string YAML keys, unreadable files,
     a disallowed API host) is a one-line message with exit status 2, never
     a traceback. Also prints one warning line per configured token that does
-    not carry the documented ``secret-token:`` prefix.
+    not carry the documented ``secret-token:`` prefix, and one line naming
+    the proxy, CA and key-log settings found in the environment, which the
+    API transport does not use (:func:`~mercury_multiorg_mcp.client.ignored_environment`).
     """
     try:
         if args.env_file:
@@ -1255,7 +1264,18 @@ def load_startup_config(
         return 2
     for line in registry.token_shape_warnings():
         print(f"{prog}: {line}", file=sys.stderr)
+    found = ignored_environment()
+    if found:
+        print(f"{prog}: {ignored_environment_warning(found)}", file=sys.stderr)
     return registry, api_base
+
+
+def ignored_environment_warning(found: list[str]) -> str:
+    """The startup line for settings the transport does not use. Names only: a proxy URL can carry a password."""
+    return (
+        f"warning: found {', '.join(found)}; this release does not use proxy, CA or key-log settings from the "
+        "environment, connects to the API host directly and verifies TLS with the certifi CA bundle"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
