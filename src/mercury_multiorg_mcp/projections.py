@@ -30,6 +30,8 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from .exact import plain_scalar
+
 # Spec markers. A spec is a dict {key: S | [S] | Spec | [Spec]}.
 S = None
 Spec = dict[str, Any]
@@ -41,7 +43,8 @@ def _project_value(value: Any, sub: Any) -> Any:
     if value is None:
         return None
     if sub is S:
-        return value if isinstance(value, _SCALARS) else None
+        # A private exact real (client decoder) leaves as its plain float.
+        return plain_scalar(value) if isinstance(value, _SCALARS) else None
     if isinstance(sub, dict):
         return _project(value, sub) if isinstance(value, dict) else None
     # list spec: [S] or [Spec]
@@ -49,7 +52,7 @@ def _project_value(value: Any, sub: Any) -> Any:
         return None
     item_spec = sub[0]
     if item_spec is S:
-        return [v for v in value if isinstance(v, _SCALARS)]
+        return [plain_scalar(v) for v in value if isinstance(v, _SCALARS)]
     return [_project(v, item_spec) for v in value if isinstance(v, dict)]
 
 
@@ -64,14 +67,19 @@ def scalar(value: Any) -> Any:
     For derived outputs (joins, display names, diagnostic rows) that copy a
     single field out of a raw object: a field documented as a scalar that
     arrives as an object or array is replaced by ``null`` rather than
-    passed through (B4).
+    passed through (B4). A private exact real leaves as its plain float.
     """
-    return value if value is None or isinstance(value, _SCALARS) else None
+    return plain_scalar(value) if value is None or isinstance(value, _SCALARS) else None
 
 
 def scalar_str(value: Any) -> str | None:
     """``value`` if it is a string, else ``None``."""
     return value if isinstance(value, str) else None
+
+
+def usable_id(value: Any) -> bool:
+    """A usable Mercury id: a non-empty string. The walk's identity test, also used for every join (v0.1.9)."""
+    return isinstance(value, str) and value != ""
 
 
 # -- nested shapes (each pinned to the live OpenAPI, docs.mercury.com, fetched 2026-09-13) --
@@ -535,8 +543,11 @@ def project_user(u: dict[str, Any]) -> dict[str, Any]:
 def project_event(ev: dict[str, Any]) -> dict[str, Any]:
     """Project an event; its patch objects go through the changed resource's own allowlist (recursively)."""
     out = _project(ev, _EVENT_FIELDS)
-    resource_type = str(ev.get("resourceType"))
-    fields = _EVENT_PATCH_FIELDS.get(resource_type)
+    # A patch spec is looked up only for a string type; any other value omits
+    # the patches (with `patchOmitted` when one was supplied), and the raw
+    # value is never converted to text.
+    resource_type = ev.get("resourceType")
+    fields = _EVENT_PATCH_FIELDS.get(resource_type) if isinstance(resource_type, str) else None
     omitted = False
     for key in ("mergePatch", "previousValues"):
         value = ev.get(key)
@@ -556,10 +567,20 @@ def project_event(ev: dict[str, Any]) -> dict[str, Any]:
 
 
 def url_fingerprint(url: Any) -> str | None:
-    """First 8 hex chars of sha256 of the full receiver URL; None when there is no string to hash."""
+    """First 8 hex chars of sha256 of the full receiver URL.
+
+    ``None`` when the URL is absent, empty, not a string, or cannot be
+    encoded as UTF-8 (a lone surrogate decoded from JSON); the webhook ``id``
+    is the identifying handle. DOCS (2026-11-29): ``url`` is a plain string
+    with no documented format.
+    """
     if not isinstance(url, str) or not url:
         return None
-    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
+    try:
+        data = url.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return hashlib.sha256(data).hexdigest()[:8]
 
 
 def project_webhook(wh: dict[str, Any]) -> dict[str, Any]:

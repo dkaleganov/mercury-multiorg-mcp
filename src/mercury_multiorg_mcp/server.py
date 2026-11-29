@@ -51,7 +51,7 @@ from .client import (
     validate_api_base,
     validate_pdf_bytes,
 )
-from .errors import MercuryMultiOrgError, RegistryError, redact
+from .errors import ExactValueError, MercuryMultiOrgError, RegistryError, redact
 from .projections import (  # noqa: F401  (re-exported for tests and callers)
     _ACCOUNT_FIELDS,
     _RECIPIENT_ATTACHMENT_FIELDS,
@@ -75,6 +75,7 @@ from .projections import (  # noqa: F401  (re-exported for tests and callers)
     project_treasury_transaction,
     project_user,
     project_webhook,
+    usable_id,
 )
 from .registry import Registry
 
@@ -335,12 +336,19 @@ def build_server(
         failure, incomplete walk) becomes a ``ToolError`` whose text is the
         fixed message from the client, prefixed with the (validated)
         entity key and scrubbed with that entity's token as a known secret.
+        A ``RecursionError`` from the awaited operation (the parser's own
+        depth error is already fixed text; this covers, for example, the
+        duplicate-row comparison inside a walk) is a fixed error too. The
+        backstop ends here: later steps touch raw rows only through scalar
+        checks.
         """
         async with _client_for(entity) as client:
             try:
                 return await fn(client)
             except (ValueError, MercuryMultiOrgError) as exc:
                 raise ToolError(f"[{entity}] {client.scrub(str(exc))}") from None
+            except RecursionError:
+                raise ToolError(f"[{entity}] the response was nested too deeply to process") from None
 
     @mcp.tool(title="List Mercury organizations", annotations=read_only("List Mercury organizations"))
     async def list_entities() -> dict[str, Any]:
@@ -498,13 +506,18 @@ def build_server(
         posted_end = f"{year + 1}-01-02"
 
         async def fetch(c: MercuryClient) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-            txns = await c.list_transactions(posted_start=posted_start, posted_end=posted_end, limit=None, order="asc")
+            # The private exact walk: the same requests as list_transactions, with
+            # each real's exact source decimal kept for the report arithmetic.
+            txns = await c._list_transactions_exact(posted_start=posted_start, posted_end=posted_end, limit=None, order="asc")
             recipients = await c.list_recipients()
             return txns, recipients
 
         txns, recipients = await _call(entity, fetch)
-        by_id = {r["id"]: r for r in recipients if isinstance(r.get("id"), str)}
-        report = summarize(txns, year=year, threshold=resolved_threshold, recipients_by_id=by_id)
+        by_id = {r["id"]: r for r in recipients if usable_id(r.get("id"))}
+        try:
+            report = summarize(txns, year=year, threshold=resolved_threshold, recipients_by_id=by_id)
+        except ExactValueError as exc:
+            raise ToolError(f"[{entity}] {exc}") from None
         report["date_basis"]["api_filter"] = {"postedStart": posted_start, "postedEnd": posted_end}
         # Exact duplicate rows the walk dropped (same id, same content); a reviewer
         # can see that the scanned count excludes them (B2).
@@ -555,18 +568,22 @@ def build_server(
         attachments, recipients = await _call(entity, fetch)
         # Every derived value comes from a projected object, never the raw row
         # (B4): a recipient name that arrives as an object is null here too.
+        # A recipient and an attachment link only through a usable id (a
+        # non-empty string) on both sides; an unmatched document keeps a null
+        # name and every recipient without a matching usable id stays listed.
         projected = [_project(r, _RECIPIENT_FIELDS) for r in recipients]
-        names = {r["id"]: scalar_str(r.get("name")) for r in projected if isinstance(r.get("id"), str)}
+        names = {r["id"]: scalar_str(r.get("name")) for r in projected if usable_id(r.get("id"))}
         documents = []
         for a in attachments:
             doc = _project(a, _RECIPIENT_ATTACHMENT_FIELDS)
-            doc["recipientName"] = names.get(scalar_str(a.get("recipientId")))
+            recipient_id = a.get("recipientId")
+            doc["recipientName"] = names.get(recipient_id) if usable_id(recipient_id) else None
             documents.append(doc)
-        with_docs = {scalar_str(a.get("recipientId")) for a in attachments}
+        with_docs = {a.get("recipientId") for a in attachments if usable_id(a.get("recipientId"))}
         without = [
             {"id": r.get("id"), "name": scalar_str(r.get("name")), "status": scalar_str(r.get("status"))}
             for r in projected
-            if scalar_str(r.get("id")) not in with_docs
+            if not (usable_id(r.get("id")) and r.get("id") in with_docs)
         ]
         return {
             "entity": entity,

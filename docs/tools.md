@@ -54,11 +54,51 @@ entity you passed: an unknown entity lists the configured keys, a missing
 token names the env var to set. Every message is scrubbed for the entity's
 own token value before it is returned. Tokens never appear in any error.
 
+The application rejects every non-2xx response it is handed and never
+follows a redirect: a redirect status that reaches the client carries a
+fixed hint, and the keepalive prints the HTTP status when one is
+available. A 307 that reaches the client, for example, reads
+`Mercury returned HTTP 307 for GET /accounts: redirect, not followed`, and
+the keepalive line ends `FAIL acme_main HTTP 307`. An earlier httpx
+protocol failure is a transport error. JSON the parser rejects for depth,
+or that holds NaN, Infinity, a real number beyond the float range or a real
+number whose exponent is beyond the exact-decimal limits anywhere in the
+response, gives a fixed error: `GET <endpoint> returned JSON nested too
+deeply to parse`, or `GET <endpoint> returned a number that is not finite
+(NaN, Infinity or out of range)`, raised by the client before any row is
+classified. A depth failure later in the same call, such as comparing two
+deeply nested duplicate rows, reads `the response was nested too deeply to
+process`. A quoted amount such as `"NaN"` is a JSON string, not a number,
+and follows the row rules of `reportable_totals` below. A declared length
+above a cap is refused before reading, without quoting the header. A
+report total that cannot be represented exactly in cents, and an
+unclassified amount that cannot be returned exactly, have their own fixed
+report errors. On the wire each deliberate tool error reads
+`Error executing tool <name>: ` followed by the fixed text. These fixed
+errors cover the paths listed here; the SDK can still log an exception it
+does not expect.
+
+Numbers: JSON reals come back as floats; a real with more significant
+digits than a float holds comes back as the nearest float. Integers and
+quoted strings keep their types. `reportable_totals` computes on the exact
+source values and withholds a report whose money values a float cannot
+carry exactly: each usable amount is the exact upstream decimal rounded
+half up to cents, sums are exact, and every computed money field, like a
+numeric `amount` copied onto an `unclassified` row, leaves the report only
+when its emitted JSON number equals the exact value. The `threshold`
+argument is a JSON number that the MCP layer has already read as a float
+before it is rounded to cents: `1.00499999999999999` arrives as `1.005`, an
+effective threshold of 1.01.
+
 Byte limits: every request declines compression (`Accept-Encoding:
 identity`); a response with any other `Content-Encoding` is refused before
 its body is read; a PDF is capped at 10 MB and a JSON body at 32 MB, both
 enforced on the bytes received while streaming (declared `Content-Length`
-above the cap fails before any byte is read).
+above the cap fails before any byte is read, without quoting the header;
+a value that is not ASCII digits is ignored and the streaming cap applies).
+The 32 MiB cap applies per JSON response and the 10 MiB cap per PDF
+response; neither limits the size of a result assembled from many pages,
+or its time.
 
 The seven tools with a `limit` argument (`list_transactions`,
 `list_statements`, `list_treasury_transactions`, `list_cards`,
@@ -233,6 +273,42 @@ excluded_summary {category: {count, amount}}
 string, otherwise the most common counterparty name on the transactions;
 an object or array in either place is never copied into the result.
 
+Decision order: an excluded kind first, then settlement (status `sent`),
+then a usable amount and its sign, then the kind table. A row outside the
+year, or of an excluded kind, with no usable amount adds 0 to its bucket
+and still counts. A `kind` or `status` that is not a string counts as
+missing: such a status shows as `not_settled:None`, and an unknown kind's
+`reason` reads `kind None is not in the classification table`. A quoted
+amount that is not a finite number (`"NaN"`, `"Infinity"`) has no usable
+amount: a settled row that could count is `amount_missing`, and the string
+stays on its `unclassified` row. Where a Mercury value selects a branch
+(`postedAt` falling back to `createdAt`, the method details,
+`checkNumber`), a number is false only when its exact value is zero, so
+`postedAt` of `1e-400` is a date that is present but unusable
+(`outside_year`); a year needs four ASCII digits.
+
+Grouping: a payment with neither a counterparty id nor a usable counterparty
+name is its own payee row (grouping `transaction`), even when its
+transaction id is missing, empty or repeated. Same-payee siblings
+(`possible_same_payee`) are counterparty-id groups in the same bucket whose
+names match after whitespace and case normalisation, compared on the
+source name before the `(unknown counterparty)` placeholder: the
+recipient's registry name when it matched, otherwise the transactions'
+most common name. A genuine name spelled `(unknown counterparty)` matches
+like any other; a name that is empty or only whitespace gives no evidence.
+Name-only groups are never siblings.
+
+Money: each usable amount is the exact source decimal rounded half up to
+cents (an amount of 10^26 or more cannot be represented that way and is
+`amount_missing`), and every sum is exact. When a computed money field
+(a payee, method, kind, sibling or review total, a signed exclusion amount,
+a report total, the upper bound or the threshold) cannot be emitted
+exactly as a JSON float, the whole report is withheld:
+`[<entity>] result withheld: a report total cannot be represented exactly in cents`.
+A numeric `amount` copied onto an `unclassified` row must keep its source
+value too, or the report is withheld with
+`[<entity>] result withheld: unclassified[<i>].amount cannot be returned exactly`.
+
 ### `list_recipients(entity)`
 
 ```text
@@ -252,7 +328,13 @@ recipients_without_docs[]  id, name | null, status | null
 
 Excluded: `url` (presigned). `recipientName`, `name`, and `status` are
 joined from the projected recipient objects, so a value that arrives as an
-object or array is null here exactly as it is in `list_recipients`.
+object or array is null here exactly as it is in `list_recipients`. A
+document links to a recipient only when both its `recipientId` and the
+recipient's `id` are non-empty strings: an unmatched document keeps
+`recipientName: null` and stays in `documents`, every recipient without a
+matching usable id is listed in `recipients_without_docs`, and
+`recipients_with_docs` counts matched recipient ids once each (a matched
+recipient whose name is null included).
 
 ## Organization, statements, treasury, credit (Phase 3)
 
@@ -530,6 +612,8 @@ is a capability in every part: the path (Slack `/services/T/B/<token>`,
 Discord `/api/webhooks/<id>/<token>`, Zapier, Make, n8n), the query, the
 userinfo, and the hostname itself (`<secret>.m.pipedream.net`), so no part
 of it is returned; `url_fingerprint` keeps two hooks distinguishable.
+`url_fingerprint` is null when the URL is absent, empty, not a string or
+cannot be encoded as UTF-8; the webhook `id` is the identifying handle.
 Mercury's list filter accepts a fourth status, `deleted`, which the
 response enum does not include; this tool applies no status filter.
 

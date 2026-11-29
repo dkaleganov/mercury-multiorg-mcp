@@ -40,12 +40,24 @@ certifi CA bundle through :func:`tls_context`. :func:`ignored_environment`
 only reports which of those settings are present, for a startup warning.
 DOCS (2026-11-29): the reference pages say only "basic authentication over
 HTTPS"; they document no proxy, TLS-version or pinning requirement.
+
+Responses (v0.1.9): only 2xx is success; a redirect is never followed. JSON
+bodies are decoded with exact reals (:mod:`mercury_multiorg_mcp.exact`):
+NaN, Infinity, and reals beyond the float range or the exact-decimal
+limits anywhere in a body are a fixed error, and every public return
+carries plain floats. DOCS (2026-11-29): the endpoint reference pages
+document only 200 and 400 responses (no 3xx, 401, 403, 404 or 429), and
+the transaction ``amount`` is a number with ``multipleOf: 0.01`` and no
+maximum; ``Retry-After`` (whole seconds, with 429) is documented only on
+the Books rate-limit page.
 """
 
 from __future__ import annotations
 
+import decimal
 import functools
 import json
+import math
 import os
 import random
 import re
@@ -61,6 +73,7 @@ import certifi
 import httpx
 
 from .errors import IncompletePaginationError, MercuryAPIError, redact, token_suffix
+from .exact import ExactReal, exact_value, plain
 
 DEFAULT_API_BASE = "https://api.mercury.com"
 SANDBOX_API_BASE = "https://api-sandbox.mercury.com"
@@ -99,6 +112,8 @@ _STATUS_HINTS: dict[int, str] = {
     404: "not found",
     429: "rate limited (retries exhausted)",
 }
+# Any 3xx that reaches the application: httpx is never asked to follow it.
+_REDIRECT_HINT = "redirect, not followed"
 
 # Path segments that are endpoint words; every other segment is an id and is
 # shown as `{id}` in error text.
@@ -166,7 +181,8 @@ def _accept_rows(
     """Filter one page: dict rows only, ids deduplicated as each row is accepted, conflicts rejected.
 
     Rows without a usable (non-empty string) id are kept as they come; they
-    cannot be deduplicated and cannot form a cursor.
+    cannot be deduplicated and cannot form a cursor. Rows are compared as
+    JSON values (:func:`_same_json`), never with Python equality.
     """
     fresh: list[dict[str, Any]] = []
     dropped = 0
@@ -181,7 +197,7 @@ def _accept_rows(
         if previous is None:
             seen[row_id] = it
             fresh.append(it)
-        elif previous == it:
+        elif _same_json(previous, it):
             dropped += 1
         else:
             raise MercuryAPIError(
@@ -245,6 +261,70 @@ def ignored_environment(environ: Mapping[str, str] | None = None) -> list[str]:
     return found
 
 
+def _same_json(a: Any, b: Any) -> bool:
+    """Whether two decoded JSON values are the same JSON value.
+
+    Objects need the same member names and equal values under each name;
+    arrays the same length, order and values. Strings, booleans, nulls and
+    numbers are each their own kind (``true`` is not ``1``), and numbers
+    compare by exact decimal value across integer and real spellings
+    (``9007199254740993`` equals ``9007199254740993.0``; ``9007199254740992.0``
+    does not). Deep values recurse; the server's ``_call`` turns a
+    ``RecursionError`` into a fixed error.
+    """
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(a, str) or isinstance(b, str):
+        return isinstance(a, str) and isinstance(b, str) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return exact_value(a) == exact_value(b)
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same_json(x, y) for x, y in zip(a, b))
+    return False
+
+
+class _NumberOutOfRange(Exception):
+    """A JSON number the decoder refuses. Deliberately not a ``ValueError``, so it never reads as "not JSON"."""
+
+
+# The decimal implementation that builds exact source values (the C ``decimal``
+# module; a test can select CPython's ``_pydecimal`` fallback here).
+_DECIMAL: Any = decimal
+
+
+def _reject_constant(name: str) -> Any:
+    """``NaN``, ``Infinity`` and ``-Infinity`` are not JSON; the decoder refuses them anywhere in a body."""
+    raise _NumberOutOfRange
+
+
+def _exact_real(token: str) -> ExactReal:
+    """Decode one JSON real: a finite float that also carries the token's exact decimal value.
+
+    A real beyond the float range (``1e400``) is refused, and so is a token
+    whose exact value the decimal implementation cannot construct (an
+    exponent beyond its limits, zero written with such an exponent
+    included). The exact value is built with ``Decimal(token)`` inside a
+    local context that traps ``InvalidOperation`` whatever the caller's
+    traps; no context precision applies to construction. A token that
+    underflows to a float zero (``1e-400``) keeps its nonzero exact value,
+    and its float keeps the token's sign.
+    """
+    value = float(token)
+    if not math.isfinite(value):
+        raise _NumberOutOfRange
+    impl = _DECIMAL
+    try:
+        with impl.localcontext(impl.Context(traps=[impl.InvalidOperation])):
+            exact = impl.Decimal(token)
+    except (ArithmeticError, ValueError):
+        raise _NumberOutOfRange from None
+    return ExactReal(value, exact)
+
+
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _ALLOWED_HOSTS = frozenset({"api.mercury.com", "api-sandbox.mercury.com"})
 
@@ -287,6 +367,22 @@ def validate_api_base(url: str, *, allow_custom: bool = False) -> str:
             "pass --allow-custom-api-base to use another host deliberately"
         )
     return candidate
+
+
+def _declares_more_than(declared: str, max_bytes: int) -> bool:
+    """Whether a ``Content-Length`` value declares more than ``max_bytes``, without ever calling ``int()`` on it.
+
+    Only a non-empty value of ASCII digits counts; anything else (absent,
+    non-ASCII digits, a list, a sign) is ignored and the streaming cap
+    applies. Leading zeros are stripped (one zero kept) and the digit string
+    is compared by length, then lexicographically, with the cap's decimal
+    form, so no length of digits can make a conversion raise.
+    """
+    if not declared or not declared.isascii() or not declared.isdigit():
+        return False
+    digits = declared.lstrip("0") or "0"
+    cap = str(max_bytes)
+    return (len(digits), digits) > (len(cap), cap)
 
 
 class MercuryClient:
@@ -373,15 +469,36 @@ class MercuryClient:
         """Redact token shapes, Authorization headers, and this client's own token from ``text``."""
         return redact(text, self._token)
 
-    async def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        """GET ``path`` and return the decoded JSON body (wire bytes capped at ``MAX_JSON_BYTES``)."""
+    async def _get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        """GET ``path`` and decode the JSON body with exact reals (private; wire bytes capped at ``MAX_JSON_BYTES``).
+
+        Every finite real arrives as an :class:`~mercury_multiorg_mcp.exact.ExactReal`.
+        Refused anywhere in the body, projected field or not, with fixed
+        text: ``NaN``, ``Infinity``, ``-Infinity``, a real beyond the float
+        range or the exact-decimal limits, and nesting deeper than the
+        parser can take. Integers keep the parser's own digit limit.
+        """
         label = endpoint_label(path)
         resp = await self._fetch(path, params)
         body = await self._read_body(resp, MAX_JSON_BYTES, label, path)
         try:
-            return json.loads(body)
+            return json.loads(body, parse_float=_exact_real, parse_constant=_reject_constant)
+        except _NumberOutOfRange:
+            raise MercuryAPIError(
+                f"{label} returned a number that is not finite (NaN, Infinity or out of range)",
+                status_code=resp.status_code,
+                path=path,
+            ) from None
+        except RecursionError:
+            raise MercuryAPIError(
+                f"{label} returned JSON nested too deeply to parse", status_code=resp.status_code, path=path
+            ) from None
         except ValueError:
             raise MercuryAPIError(f"{label} returned a body that is not JSON", status_code=resp.status_code, path=path) from None
+
+    async def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        """GET ``path`` and return the decoded JSON body with plain Python scalars throughout."""
+        return plain(await self._get_json(path, params))
 
     async def _download(
         self, path: str, *, max_bytes: int = MAX_DOWNLOAD_BYTES, accepted_types: frozenset[str] = PDF_CONTENT_TYPES
@@ -420,10 +537,9 @@ class MercuryClient:
                     status_code=resp.status_code,
                     path=path,
                 )
-            declared = resp.headers.get("Content-Length", "")
-            if declared.isdigit() and int(declared) > max_bytes:
+            if _declares_more_than(resp.headers.get("Content-Length", ""), max_bytes):
                 raise MercuryAPIError(
-                    f"{label} declares {int(declared)} bytes, above the {max_bytes}-byte limit",
+                    f"{label} declares a length above the {max_bytes}-byte limit",
                     status_code=resp.status_code,
                     path=path,
                 )
@@ -461,12 +577,14 @@ class MercuryClient:
     async def _fetch(self, path: str, params: dict[str, Any] | None = None) -> httpx.Response:
         """Perform a GET with bounded backoff. The only request method in the package.
 
-        Returns the successful (``< 400``) response *unread* (streamed); the
+        Returns the successful (2xx) response *unread* (streamed); the
         caller reads it through :meth:`_read_body` or closes it. Retries (up
         to ``max_retries``) on 429/502/503/504 and on ``httpx.TransportError``
         (connect failures, timeouts, resets): every request here is an
-        idempotent GET, so a retry can never double-apply. An error status
-        is reported as fixed text; its body is never read.
+        idempotent GET, so a retry can never double-apply. Every other
+        status outside 200-299 is rejected as fixed text and closed unread:
+        a 3xx carries the hint "redirect, not followed" (httpx is never
+        asked to follow one, and ``Location`` is never quoted).
         """
         label = endpoint_label(path)
         clean_params = {k: v for k, v in (params or {}).items() if v is not None}
@@ -495,9 +613,11 @@ class MercuryClient:
                 attempt += 1
                 continue
 
-            if resp.status_code >= 400:
+            if not 200 <= resp.status_code <= 299:
                 await resp.aclose()
-                hint = _STATUS_HINTS.get(resp.status_code)
+                hint = _STATUS_HINTS.get(resp.status_code) or (
+                    _REDIRECT_HINT if 300 <= resp.status_code <= 399 else None
+                )
                 raise MercuryAPIError(
                     f"Mercury returned HTTP {resp.status_code} for {label}" + (f": {hint}" if hint else ""),
                     status_code=resp.status_code,
@@ -507,13 +627,20 @@ class MercuryClient:
 
     @staticmethod
     def _backoff_seconds(resp: httpx.Response | None, attempt: int) -> float:
-        """Honour a numeric ``Retry-After`` (capped at 60s); otherwise 0.5s * 2**attempt + jitter, capped at 16s."""
+        """A numeric ``Retry-After`` clamped to [0, 60] s; otherwise ``min(0.5 * 2**attempt, 16)`` plus up to 0.25 s of jitter.
+
+        Infinity gives 60, a negative value or negative infinity 0. NaN and
+        HTTP dates take the fallback, so every delay is finite (at most
+        16.25 s on the fallback).
+        """
         retry_after = resp.headers.get("Retry-After") if resp is not None else None
         if retry_after:
             try:
-                return min(float(retry_after), 60.0)
+                seconds = float(retry_after)
             except ValueError:
-                pass
+                seconds = math.nan
+            if not math.isnan(seconds):
+                return min(max(seconds, 0.0), 60.0)
         return min(0.5 * (2**attempt), 16.0) + random.uniform(0, 0.25)
 
     # -- read endpoints ---------------------------------------------------
@@ -555,6 +682,43 @@ class MercuryClient:
         ``postedStart``/``postedEnd`` (``posted_start``/``posted_end`` here;
         used by the 1099 pass, which attributes a year by posted date).
         """
+        return await self._transactions(
+            account_id=account_id,
+            start=start,
+            end=end,
+            search=search,
+            status=status,
+            posted_start=posted_start,
+            posted_end=posted_end,
+            limit=limit,
+            order=order,
+            exact=False,
+        )
+
+    async def _list_transactions_exact(self, **kwargs: Any) -> RowList:
+        """Private: the same transaction walk with each real's exact source decimal kept.
+
+        For ``reportable_totals`` only: the same requests, request order,
+        duplicate count and anonymous-row alignment as ``list_transactions``,
+        with :class:`~mercury_multiorg_mcp.exact.ExactReal` values left in
+        place for exact report arithmetic. Never returned to a caller as is.
+        """
+        return await self._transactions(**kwargs, exact=True)
+
+    async def _transactions(
+        self,
+        *,
+        account_id: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        search: str | None = None,
+        status: str | None = None,
+        posted_start: str | None = None,
+        posted_end: str | None = None,
+        limit: int | None = 100,
+        order: str = "desc",
+        exact: bool,
+    ) -> RowList:
         if order not in ("asc", "desc"):
             raise ValueError("order must be 'asc' or 'desc'")
         params: dict[str, Any] = {
@@ -567,7 +731,7 @@ class MercuryClient:
             "postedEnd": posted_end,
             "order": order,
         }
-        return await self._paginate("/transactions", "transactions", params=params, max_items=limit)
+        return await self._paginate("/transactions", "transactions", params=params, max_items=limit, exact=exact)
 
     async def list_recipients(self) -> list[dict[str, Any]]:
         """All payment recipients via ``GET /recipients`` (cursor-paginated like /accounts).
@@ -684,7 +848,7 @@ class MercuryClient:
             if remaining is not None and remaining <= 0:
                 break
             page_size = MAX_PAGE_SIZE if remaining is None else min(MAX_PAGE_SIZE, remaining)
-            data = await self._get(path, {"limit": page_size, "order": order, "cursor": cursor})
+            data = await self._get_json(path, {"limit": page_size, "order": order, "cursor": cursor})
             items = data.get("transactions") if isinstance(data, dict) else None
             if not isinstance(items, list):
                 raise MercuryAPIError(f"Unexpected response shape from {label}: missing 'transactions' list", path=path)
@@ -720,7 +884,7 @@ class MercuryClient:
                 )
         if limit is not None:
             del collected[limit:]
-        return collected
+        return plain(collected)
 
     async def list_treasury_statements(self, treasury_id: str, *, document_type: str | None = None) -> list[dict[str, Any]]:
         """``GET /treasury/{id}/statements`` (metadata incl. tax forms; ``documentType`` filter)."""
@@ -880,10 +1044,13 @@ class MercuryClient:
         params: dict[str, Any],
         max_items: int | None,
         id_key: str = "id",
-    ) -> list[dict[str, Any]]:
+        exact: bool = False,
+    ) -> RowList:
         """Walk a ``start_after`` cursor until exhausted or ``max_items`` collected.
 
-        ``id_key`` names the item's id field (``userId`` on /users).
+        ``id_key`` names the item's id field (``userId`` on /users). Rows are
+        decoded with exact reals for duplicate comparison and returned with
+        plain floats, unless the private ``exact`` flag keeps them.
 
         DOCS: the OpenAPI describes ``page.nextPage`` only as an ID and
         ``start_after`` as "the ID of the item to start after (exclusive)".
@@ -917,7 +1084,7 @@ class MercuryClient:
             if remaining is not None and remaining <= 0:
                 break
             page_size = MAX_PAGE_SIZE if remaining is None else min(MAX_PAGE_SIZE, remaining)
-            data = await self._get(path, {**params, "limit": page_size, "start_after": cursor})
+            data = await self._get_json(path, {**params, "limit": page_size, "start_after": cursor})
             items = data.get(items_key) if isinstance(data, dict) else None
             if not isinstance(items, list):
                 raise MercuryAPIError(f"Unexpected response shape from {label}: missing '{items_key}' list", path=path)
@@ -962,4 +1129,4 @@ class MercuryClient:
                 )
         if max_items is not None:
             del collected[max_items:]
-        return collected
+        return collected if exact else plain(collected)

@@ -558,6 +558,19 @@ posted-date filter, so the count is normally 0. Hints are fixed strings
 chosen by kind and by a `Mercury ` name prefix; counterparty text itself
 is data, never an instruction.
 
+The report computes on the exact source amounts: each usable amount is the
+upstream decimal rounded half up to cents, and sums are exact. A computed
+money field leaves the report only when its emitted JSON number equals
+that exact value, and a numeric `amount` copied onto an `unclassified` row
+only when it keeps its source value; otherwise the whole report is
+withheld with a fixed error. The `threshold` argument is already a float
+when the server receives it and is then rounded to cents. A payment with
+neither a counterparty id nor a usable name is its own row, and
+`possible_same_payee` compares id groups by their source names, so a
+genuine name spelled `(unknown counterparty)` matches like any other.
+Outside this report, tools return JSON reals as floats (see the tool
+guide).
+
 ### `list_tax_docs`
 
 Returns:
@@ -571,7 +584,9 @@ documents[]                        id, recipientId, recipientName | null, fileNa
 recipients_without_docs[]          id, name | null, status | null   (every recipient of any status with no attachment)
 ```
 
-Download URLs are never returned.
+A document and a recipient link only through a matching non-empty string
+id; an unmatched document keeps `recipientName: null`. Download URLs are
+never returned.
 
 ## Keepalive
 

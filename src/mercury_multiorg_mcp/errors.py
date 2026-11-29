@@ -90,6 +90,15 @@ class MissingTokenError(MercuryMultiOrgError):
         )
 
 
+class ExactValueError(MercuryMultiOrgError):
+    """A result holds a value that cannot be returned exactly, so the whole result is withheld (v0.1.9).
+
+    The message is fixed text beginning ``result withheld:``. It names a
+    field or a map by its declared name and integer indexes, never a value
+    or a dynamic key. Tools prefix it with the validated entity key.
+    """
+
+
 class MercuryAPIError(MercuryMultiOrgError):
     """Mercury returned an error status, the HTTP call itself failed, or a walk could not complete.
 
