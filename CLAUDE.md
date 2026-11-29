@@ -538,6 +538,32 @@ not use the third-party standalone `fastmcp` package — official SDK only.
     arguments, schemas, hints, outputs, and error text are unchanged. The
     length cap in `tests/test_descriptions_v015.py` drops from 3,300 to
     1,900.
+12. v0.1.9 (2026-11-29): a security hardening release from an independent
+    security review of v0.1.8. Decision: fix findings MER-01 to MER-08 in
+    one patch, MER-07's quick parts only, with the five report-correctness
+    parts (D16); defer a per-request deadline, a hashed requirements asset,
+    and proxy and CA flags. The CA bundle has a floor
+    (`certifi>=2026.10.19`, no ceiling, since CA updates are security
+    fixes); the API transport builds its TLS context from certifi and uses
+    no proxy, CA or key-log setting from the environment, while a separate
+    startup diagnostic reports their presence; one pass per completed JSON
+    result cuts and escapes free text, and exact values and keys are
+    returned unchanged or the result is withheld; status keys are checked
+    before aggregation; `--env-file` applies only token lines and the
+    registry path, literally; tokens are checked for sendable characters;
+    the keepalive isolates entities. JSON reals keep exact source decimals
+    for duplicate comparison and report money (`exact.py`), while public
+    results keep plain floats. Tests: `tests/test_v019_dependencies.py`,
+    `tests/test_v019_transport.py`, `tests/test_v019_hostile_upstream.py`,
+    `tests/test_v019_tokens.py`, `tests/test_v019_env_file.py`,
+    `tests/test_v019_untrusted_text.py` (with the versioned
+    `tests/fixtures/escape_vectors_v1.json`),
+    `tests/test_v019_agentic_docs.py` and `tests/test_v019_release.py`;
+    945 tests pass (395 at v0.1.8), and removing each new guard fails at
+    least one of them. Measured: certifi 2026.11.20 holds 113 trust
+    anchors and no "emSign ECC Root CA - G3"; the TLS context equals
+    `ssl.create_default_context(cafile=certifi.where())` on CPython 3.12.13
+    (OpenSSL 3.5.7) in every compared attribute.
 
 ## Definition of done for public
 

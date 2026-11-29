@@ -1,5 +1,115 @@
 # Changelog
 
+## 0.1.9 (2026-11-29)
+
+v0.1.9: a security hardening release. Runtime behavior changes; read
+"Changes you may notice" before upgrading, and restart the server and any
+scheduled keepalive afterwards.
+
+- Version 0.1.9.
+- Dependencies: `certifi>=2026.10.19` is now a direct dependency, so
+  installing this release also upgrades an older CA bundle. The lock moves
+  certifi to 2026.11.20, opentelemetry-api to 1.45.2 and PyJWT to 2.15.1
+  (PYSEC-2026-4320, CVE-2026-114603, CVE-2026-126360, PYSEC-2026-4141,
+  PYSEC-2026-4183). From a clone, pull and run `uv sync`.
+- Network: the API transport connects to its configured host directly and
+  uses the certifi CA bundle to verify HTTPS peers. It does not use proxy
+  settings (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, system proxy
+  settings), the `SSL_CERT_FILE` and `SSL_CERT_DIR` variables, or
+  `SSLKEYLOGFILE`. Both CLIs separately check whether these settings are
+  present and print one warning line naming them.
+- Text in results: in JSON results, a free-text value (names, memos,
+  notes, descriptions, file names, emails, invoice, PO and check numbers)
+  keeps its first 5,000 code points, and disallowed code points come back
+  as visible text (`\u202e`, `\U000e0041`). The object holding a cut
+  value lists it in `truncated_fields`; the result counts cut values in
+  `truncated_field_count` and escapes in `escaped_characters`. These keys
+  appear only when something changed. This filter never changes ids,
+  amounts, dates, enums, links or keys: a result with such a value
+  containing a disallowed code point, or longer than 1,000 code points,
+  fails with a fixed error naming the field. Grouping, joins and searches
+  use the original text. PDFs stay verbatim.
+- Numbers: JSON reals still come back as floats, so a real with more
+  significant digits than a float holds comes back as the nearest float.
+  `reportable_totals` reads the exact source amounts, rounds each one half
+  up to cents and keeps every sum exact; its `threshold` argument is
+  already a float when the server receives it and is then rounded to
+  cents.
+- `--env-file` applies token bindings (`MERCURY_TOKEN_*`) and the
+  optional registry path (`MERCURY_ENTITIES_FILE`), reads values
+  literally, keeps `PYTHON_DOTENV_DISABLED` (`1`, `true`, `t`, `yes` or `y`
+  in any case turns the file off; `0` leaves it on), and ignores every
+  other key with a warning. On POSIX both CLIs warn when the file has group
+  or other permission bits, or when another user owns it. A token binding
+  that cannot be applied leaves every entity using that variable without a
+  token; other parsed token bindings still apply.
+- Tokens: after surrounding whitespace is trimmed, a token with a space, a
+  control character or a non-ASCII character gets a startup warning, which
+  takes the place of the prefix warning, and a fixed per-entity error
+  naming its environment variable, and is never sent. The keepalive visits
+  each entity in order; an unusable token or a client that cannot be set up
+  gives a FAIL line for that entity only, and with no token at all it
+  still prints one aggregate line.
+- Errors: an entity whose client cannot be set up gets a fixed tool error;
+  any status outside 2xx is an error, redirects included (they are still
+  not followed): a 307 that reaches the client names 307 in the tool error
+  and in the keepalive line. JSON nested too deeply to parse, or holding
+  NaN, Infinity, a real number beyond the float range or one beyond the
+  exact-decimal limits, is a fixed error raised before any row is
+  classified; nesting too deep for a later step of the same call has its
+  own fixed error. A declared length above a cap is refused without quoting
+  it; `Retry-After` is clamped to 0 to 60 seconds, with NaN on the normal
+  backoff; `reportable_totals` treats a non-string `kind` or `status`, and
+  a quoted amount that is not a finite number, as missing, and withholds
+  the report when a status key cannot be returned unchanged or two
+  different statuses would share one `excluded_summary` key. A webhook URL
+  that cannot be encoded gives a null fingerprint.
+- Reports: payments without a counterparty id or usable name stay
+  separate. Distinct id groups with the same normalized source name can
+  be flagged together, including a genuine name spelled
+  `(unknown counterparty)`. A recipient and an attachment link through a
+  matching non-empty string id. Duplicate rows compare JSON types and
+  exact numeric values. Computed totals preserve source cents. When an
+  existing numeric output cannot carry a computed total in cents, the
+  entire report is withheld. A copied numeric amount on an unclassified
+  row must also keep its source value or the report is withheld. The
+  reference report fixtures keep their values and order.
+- Docs: README gains "Agentic clients" (keeping tokens away from agents
+  that have shell, file or web tools) and a reminder beside each client
+  example. The security model, `.env.example`, docs/tools.md,
+  docs/keepalive.md and `server.json` match the code.
+- Changes you may notice:
+  - A network that needs a proxy or a private CA cannot reach Mercury
+    through this release, and a proxy that was optional is now bypassed.
+    Proxy and CA flags are planned, with no date.
+  - Before upgrading, move `MERCURY_API_BASE` (a sandbox base, say) and
+    `MERCURY_ALLOW_DOCUMENTS` out of an env file: pass `--api-base` or
+    `--allow-documents`, or set them in the real environment. With only
+    the file setting removed, the host is production and the two PDF
+    tools are not registered; a flag or a real process setting still
+    takes precedence. Check the host before first use.
+  - `${VAR}` in an env file is no longer expanded. Write the value itself;
+    for the registry path use `~/` or an absolute path.
+  - A variable already set in the environment wins over the env file, even
+    when it is empty.
+  - An env file that cannot be read as UTF-8, or an unusable selected
+    registry, stops startup for the whole configuration.
+  - Free text holding emoji joiners, soft hyphens, byte-order marks or
+    carriage returns shows escape text. Use the original query to repeat a
+    search. Event patches can carry a `truncated_fields` key, which is
+    server metadata, and a cut or escaped patch value cannot rebuild
+    Mercury's value. Paging's `truncated` flag keeps its meaning.
+  - A redirect status delivered to the client fails the call; the
+    keepalive prints the HTTP status when one is available.
+  - Upgrading an existing pip or uvx environment enforces the certifi
+    floor; check its opentelemetry-api and PyJWT versions separately.
+  - A whole-request deadline is still deferred.
+- Tests: new tests per change; the v0.1.4 contract and results snapshots
+  still match.
+- README, `pyproject.toml`, `server.json` and `uv.lock`: current-version
+  pins move to 0.1.9. Historical 0.1.8 mentions are unchanged.
+- CLAUDE.md: phase entry 12 records the decisions.
+
 ## 0.1.8 (2026-11-21)
 
 v0.1.8: a wording release. No runtime changes: tool names, titles,
