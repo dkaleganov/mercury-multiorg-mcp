@@ -369,6 +369,9 @@ not drop back to 1.x. Anticipated tool failures must raise
 `mcp.server.mcpserver.exceptions.ToolError` so the model sees the message;
 any other exception reaches the client only as "Error executing tool".
 httpx, pydantic>=2, pyyaml, python-dotenv. Pin all versions.
+certifi is a direct dependency with a floor (`certifi>=2026.10.19`, v0.1.9)
+and no ceiling: its releases are CA trust updates, and a ceiling would keep
+an environment on a bundle that still trusts a distrusted root.
 Before scaffolding or changing SDK usage, read the MCP quickstart at
 modelcontextprotocol.io and the python-sdk README on GitHub; where they
 contradict this file, they win, and the discrepancy gets a code comment. Do

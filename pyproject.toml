@@ -25,6 +25,10 @@ dependencies = [
   # Official MCP Python SDK, v2 line (MCPServer). v2 is the current stable
   # release line as of 2026-09; do not drop below 2.2 or cross 3.
   "mcp>=2.2,<3",
+  # The API client builds its TLS context from this CA bundle. The floor
+  # keeps out bundles that still trust a distrusted root (PYSEC-2026-4320);
+  # there is no ceiling, because certifi releases are CA trust updates.
+  "certifi>=2026.10.19",
   "httpx>=0.28,<0.29",
   "pydantic>=2.13,<3",
   "pyyaml>=6.0,<7",
