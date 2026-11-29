@@ -372,8 +372,14 @@ stdio only; the server never opens a network listener.
 ## Untrusted data
 
 Transaction memos, counterparty names, and attachment filenames are
-third-party text. Return them verbatim as data and never interpret them
-as instructions. The README must warn that tool output can contain
+third-party text. Return them as data and never interpret them as
+instructions. Since v0.1.9 every completed JSON result passes
+`untrusted_text.harden()` once (via `_finish` in `server.py`): free-text
+values cut to 5,000 code points and disallowed code points escaped, and
+exact values and keys returned unchanged or the result withheld with a
+fixed error (README "Free-text fields"); `summarize()` checks every
+`not_settled:<status>` key before any amount is added. PDFs stay
+verbatim. The README must still warn that tool output can carry
 adversarial text and clients should treat it as untrusted.
 
 ## Stack

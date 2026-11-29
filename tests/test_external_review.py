@@ -800,7 +800,8 @@ def test_hardening_readme_and_docs_carry_the_new_contract():
     # v0.1.3: pinned to the release tag, since PyPI renders this README out of context (v0.1.4: its own repository)
     assert "https://github.com/dkaleganov/mercury-multiorg-mcp/blob/v0.1.8/CLAUDE.md" in readme
     assert "/blob/main/" not in readme
-    for needle in ("--allow-documents", "unredacted", "history note", "url_fingerprint", "allowlisted at every level", "--allow-custom-api-base", "wire bytes"):
+    # v0.1.9: the structured-fields row now reads "allowlisted at each projected level" (derived fields and three added keys).
+    for needle in ("--allow-documents", "unredacted", "history note", "url_fingerprint", "allowlisted at each projected level", "--allow-custom-api-base", "wire bytes"):
         assert needle in readme.lower(), needle
     for needle in ("url_fingerprint", "--allow-documents", "walked in full", "every level"):
         assert needle in tools, needle

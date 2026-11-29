@@ -24,9 +24,9 @@ What leaves this server falls into four classes, and the guarantees differ:
 
 | Class | What it is | Guarantee |
 | --- | --- | --- |
-| **Structured fields** | Every key of every object in a tool result | Allowlisted at every level: each object, and each nested object inside it, is projected through an explicit allowlist copied from the live schema. A key that is not listed does not leave the server, at any depth. Account numbers and tax ids appear only as their last four digits; routing numbers, counterparty bank details, postal addresses, card expiry, presigned download URLs, invoice pay-page slugs, webhook receiver URLs, and webhook signing secrets are never returned. |
+| **Structured fields** | Every key of every object in a tool result | Upstream object fields are allowlisted at each projected level: each object, and each nested object inside it, is projected through an explicit allowlist copied from the live schema. A key that is not listed does not leave the server, at any depth. Results also carry derived fields (joins, totals, report groups) and three keys this server adds: `truncated_field_count`, `escaped_characters` and `truncated_fields`. Account numbers and tax ids appear only as their last four digits; routing numbers, counterparty bank details, postal addresses, card expiry, presigned download URLs, invoice pay-page slugs, webhook receiver URLs, and webhook signing secrets are never returned. |
 | **Tool errors** | The text of an `is_error` result | Upstream HTTP-status errors contain the status, a masked endpoint label and a fixed hint. Validation and configuration errors use their own actionable formats. Resolved known-token values of at least eight characters are scrubbed. Nothing from Mercury's response body or headers is quoted, and no argument you passed is echoed (an invalid id is reported as "invalid id format"). Argument-validation failures (a wrong type, a missing required argument) are rendered by this server as the field path and the expected type only, for example `year: expected an integer (int_parsing)`; the MCP SDK's own rendering, which quotes the value you passed, never reaches the client. |
-| **Free-text fields** | Transaction memos, counterparty names, bank descriptions, invoice memos and notes, attachment file names, customer and user names | Returned verbatim. They are third-party text and can contain anything, including instructions aimed at the model and identifiers typed by a human. Treat every tool result as untrusted data, never as instructions. |
+| **Free-text fields** | Names, memos, notes, descriptions, file names, emails, and invoice, PO and check numbers | Third-party text. Each free-text value keeps its first 5,000 code points; the object that holds a cut value names it in `truncated_fields` (`key[i]` for an item of a list), and the result counts cut values in `truncated_field_count`. Disallowed code points (Unicode Cc and Cf except tab and line feed, U+2028, U+2029, the tag block U+E0000 to U+E007F, and surrogate code points) become visible text such as `\u202e` or `\U000e0041`, counted in `escaped_characters`. These keys appear only when something changed. Ids, amounts, dates, enums, links and every key are exact values and are never changed: a result whose exact value contains a disallowed code point, or exceeds 1,000 code points, is withheld with a fixed error that names the field. This filter keeps exact strings and keys as they are; numbers are not text, and JSON reals come back as floats (a real with more significant digits than a float holds comes back as the nearest float), while `reportable_totals` computes on the exact source amounts. Grouping, joins and searches use the original text; to repeat a search, use your original query. The text can still carry instructions aimed at the model and identifiers typed by a human. Treat every tool result as untrusted data, never as instructions. |
 | **Documents** | Statement and invoice PDFs from `get_statement_pdf` / `get_invoice_pdf` | **Verbatim and unredacted**, opt-in only. A statement PDF contains the full account number, routing number, address, and every transaction. The two tools exist only when the server is started with `--allow-documents` or with `MERCURY_ALLOW_DOCUMENTS` set to a true value in its own environment (an `--env-file` cannot set it); `server_info.documents_enabled` reports the setting. The body must arrive as `application/pdf` (or `application/octet-stream`), start with `%PDF-`, and carry a `%%EOF` marker within the last 2 KiB once trailing PDF whitespace is ignored; anything else is a clean error. That is an envelope check, not PDF parsing: a document that passes it can still be malformed inside, and the bytes are returned exactly as received. |
 
 The rest of the model:
@@ -439,6 +439,9 @@ list_tax_docs               see the `list_tax_docs` section below (documents[] {
 reportable_totals           see the `reportable_totals` section below
 ```
 
+Any object may carry `truncated_fields`, and any result `truncated_field_count`
+and `escaped_characters` (see "Free-text fields").
+
 ### Returns for the Phase 3 tools
 
 ```text
@@ -485,6 +488,9 @@ list_events                 entity, filters, count, truncated, duplicates_droppe
 list_webhooks               entity, count, duplicates_dropped, webhooks[] {id, url_fingerprint (first 8 hex chars of sha256 of the
                             receiver URL), status, enabled, eventTypes, filterPaths, createdAt, updatedAt}
 ```
+
+Any object may carry `truncated_fields`, and any result `truncated_field_count`
+and `escaped_characters` (see "Free-text fields").
 
 Every nested object above has its own allowlist; a key Mercury adds
 tomorrow at any depth is dropped, not passed through.
@@ -589,7 +595,10 @@ neither a counterparty id nor a usable name is its own row, and
 `possible_same_payee` compares id groups by their source names, so a
 genuine name spelled `(unknown counterparty)` matches like any other.
 Outside this report, tools return JSON reals as floats (see the tool
-guide).
+guide). A status key that cannot be returned unchanged, or two statuses
+that would share one `excluded_summary` key (a missing status and the
+literal text `None`), withhold the report with a fixed error before any
+total is computed.
 
 ### `list_tax_docs`
 
@@ -599,7 +608,7 @@ Returns:
 entity
 document_count, recipient_count, recipients_with_docs
 duplicates_dropped                 {attachments, recipients}
-documents[]                        id, recipientId, recipientName | null, fileName (verbatim third-party text),
+documents[]                        id, recipientId, recipientName | null, fileName (third-party text, see "Free-text fields"),
                                    formType (w9 | w8BEN | w8BENE | unknown | null), uploadedAt
 recipients_without_docs[]          id, name | null, status | null   (every recipient of any status with no attachment)
 ```

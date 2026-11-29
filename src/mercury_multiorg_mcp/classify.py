@@ -114,6 +114,7 @@ from typing import Any
 from .errors import ExactValueError
 from .exact import ExactReal, exact_value, source_truth
 from .projections import scalar, scalar_str
+from .untrusted_text import MAX_EXACT_CHARS, exact_ok, key_error
 
 SETTLED_STATUSES = frozenset({"sent"})
 
@@ -245,6 +246,12 @@ PLACEHOLDER = "(unknown counterparty)"
 TOTAL_NOT_EXACT = "result withheld: a report total cannot be represented exactly in cents"
 
 
+NOT_SETTLED_PREFIX = "not_settled:"
+# A status key is checked before the prefix is joined: the complete key must fit MAX_EXACT_CHARS.
+STATUS_BUDGET = MAX_EXACT_CHARS - len(NOT_SETTLED_PREFIX)
+STATUS_COLLISION = "result withheld: excluded_summary would put two different transaction statuses under one key"
+
+
 def unclassified_amount_not_exact(index: int) -> str:
     """Fixed error body for a copied diagnostic amount that would change on the way out."""
     return f"result withheld: unclassified[{index}].amount cannot be returned exactly"
@@ -298,6 +305,56 @@ def _text(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def status_exclusion(txn: dict[str, Any]) -> tuple[bool, str | None]:
+    """``(excluded as not settled, status)``: the excluded-kind and settlement decisions of :func:`classify`.
+
+    One helper serves the classifier and the status-key preflight, so both
+    route every row the same way. The status is ``None`` when missing or not
+    a string.
+    """
+    if _text(txn.get("kind")) in EXCLUDE_KINDS:
+        return False, None
+    status = _text(txn.get("status"))
+    return status not in SETTLED_STATUSES, status
+
+
+def check_status_key(status: str | None, origins: dict[str, str | None]) -> None:
+    """Check the ``excluded_summary`` key one status will build, before any amount is added (D5).
+
+    The status must fit :data:`STATUS_BUDGET` code points (988, so the whole
+    key fits 1,000) and hold no disallowed code point; a missing status
+    renders as ``None``. The origin table is checked by membership, so a
+    stored missing status differs from a key not yet seen, and a key that an
+    earlier row built from a different status (a missing one against the
+    text ``None``) fails. Raises :class:`ExactValueError` with fixed text.
+    """
+    if status is not None and (len(status) > STATUS_BUDGET or not exact_ok(status)):
+        raise key_error("excluded_summary")
+    key = f"{NOT_SETTLED_PREFIX}{status}"
+    if key in origins:
+        if origins[key] != status:
+            raise ExactValueError(STATUS_COLLISION)
+    else:
+        origins[key] = status
+
+
+def preflight_status_keys(transactions: list[dict[str, Any]], year: int) -> None:
+    """One pass over the rows that will produce a status exclusion, with the accounting pass's own routing.
+
+    Year basis (:func:`year_basis`), then the excluded kind, then
+    settlement: a row outside the year or of an excluded kind goes to its
+    fixed bucket and never builds a status key.
+    """
+    origins: dict[str, str | None] = {}
+    for txn in transactions:
+        basis, _ = year_basis(txn)
+        if _year_of(basis) != year:
+            continue
+        not_settled, status = status_exclusion(txn)
+        if not_settled:
+            check_status_key(status, origins)
+
+
 def classify(txn: dict[str, Any]) -> Verdict:
     """Apply the classification table to one raw transaction.
 
@@ -310,9 +367,9 @@ def classify(txn: dict[str, Any]) -> Verdict:
         category, reason = EXCLUDE_KINDS[kind]
         return Verdict("exclude", category, reason)
 
-    status = _text(txn.get("status"))
-    if status not in SETTLED_STATUSES:
-        return Verdict("exclude", f"not_settled:{status}", "only status 'sent' is completed money movement")
+    not_settled, status = status_exclusion(txn)
+    if not_settled:
+        return Verdict("exclude", f"{NOT_SETTLED_PREFIX}{status}", "only status 'sent' is completed money movement")
 
     amount = to_cents(txn.get("amount"))
     if amount is None:
@@ -455,12 +512,15 @@ def summarize(
     ``transactions`` is a completed, deduplicated walk: a direct caller that
     repeats a usable transaction id gets separate groups for those rows.
 
-    Raises :class:`~mercury_multiorg_mcp.errors.ExactValueError` when a money
-    field cannot be emitted exactly in cents, or a copied unclassified
-    amount would change; the report is then withheld as a whole.
+    Raises :class:`~mercury_multiorg_mcp.errors.ExactValueError` when a
+    status key cannot be returned unchanged or two statuses would share one
+    key (checked first, before any amount is added), when a money field
+    cannot be emitted exactly in cents, or when a copied unclassified amount
+    would change; the report is then withheld as a whole.
     """
     recipients_by_id = recipients_by_id or {}
     threshold_cents = validate_threshold(threshold)
+    preflight_status_keys(transactions, year)  # every status key is checked before any amount is added
     try:
         with localcontext(TOTALS_CONTEXT):
             return _summarize(transactions, year, threshold_cents, recipients_by_id)
